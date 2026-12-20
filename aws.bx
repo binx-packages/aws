@@ -1,0 +1,1403 @@
+/*
+  aws: what every Amazon Web Services package needs, written in BinX:
+  finding the credentials and the region as the AWS SDKs do, signing
+  requests (Signature Version 4), and calling a service's API with
+  retries, failures with a kind, and tracing.
+
+    import aws
+
+    fn main() -> ! {
+      let s = aws.session()?            // the region and credentials, from the environment
+      print(s.region)
+      let answer = s.call_json("sqs", "AmazonSQS.ListQueues", "\{}")?
+      print(answer)
+    }
+
+  The sqs package (and the ones to come: SES, S3...) is built on it;
+  programs rarely call it directly, apart from `aws.session()` and its
+  settings.
+
+  The file reads top to bottom:
+
+    credentials      what signs a request, and where it comes from
+    the chain        environment, profiles, SSO, roles, containers, EC2
+    regions          which region, and each service's address there
+    sessions         credentials kept fresh, shared by every process
+    calling          the JSON protocol, retries, failures
+    signing          Signature Version 4
+    small pieces     hex, URL encoding, INI files, XML tags, sorting
+*/
+
+import crypto
+import env
+import fs
+import http
+import json
+import time
+
+// ================================================================ credentials
+
+/*
+  What signs a request: an access key and its secret, plus a session token
+  for temporary credentials, which expire (`expires_ms`, milliseconds
+  since 1970, UTC; 0 for never). `source` says where they came from ("environment",
+  "profile default", "sso", "web identity", "container", "ec2"...), for
+  logs: never the secret.
+*/
+type Credentials {
+  access_key: String
+  #[Sensitive]
+  secret_key: String
+  #[Sensitive]
+  session_token: String
+  expires_ms: Int
+  source: String
+}
+
+// Credentials given directly: an access key and its secret, and a
+// session token for temporary ones ("" if none).
+fn credentials(access_key: String, secret_key: String, session_token: String) -> Credentials {
+  Credentials(access_key, secret_key, session_token, 0, "given")
+}
+
+// ================================================================ the chain
+
+/*
+  Finds credentials as the AWS SDKs do, in this order:
+
+    1. the environment: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
+       AWS_SESSION_TOKEN;
+    2. a web identity token (Kubernetes' IRSA, GitHub Actions' OIDC):
+       AWS_WEB_IDENTITY_TOKEN_FILE and AWS_ROLE_ARN, exchanged with STS;
+    3. the profile (AWS_PROFILE, or "default") in ~/.aws/credentials and
+       ~/.aws/config: keys, IAM Identity Center (SSO), a role assumed
+       from another profile, or a web identity token;
+    4. a container's credentials (ECS, EKS Pod Identity):
+       AWS_CONTAINER_CREDENTIALS_RELATIVE_URI or _FULL_URI;
+    5. an EC2 instance's role, through the instance metadata service
+       (IMDSv2), unless AWS_EC2_METADATA_DISABLED is true.
+
+  The first that has credentials gives them; one that's set up but fails
+  (a profile naming a role that can't be assumed) is a failure, as in
+  the SDKs, rather than a silent fall to the next.
+*/
+fn find_credentials(region: String) -> Credentials! {
+  match from_environment()? {
+    some(c) -> return c
+    none -> {}
+  }
+  match from_web_identity_env(region)? {
+    some(c) -> return c
+    none -> {}
+  }
+  match from_profile(profile_name(), region, 0)? {
+    some(c) -> return c
+    none -> {}
+  }
+  match from_container()? {
+    some(c) -> return c
+    none -> {}
+  }
+  match from_ec2()? {
+    some(c) -> return c
+    none -> {}
+  }
+  Unauthorized("aws: no credentials found: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, use a profile (AWS_PROFILE), or run where AWS gives them (a role on EC2, ECS or EKS)")
+}
+
+private fn setting(name: String) -> String {
+  (env.get(name) ?? "").trim()
+}
+
+private fn from_environment() -> Credentials?! {
+  let key = setting("AWS_ACCESS_KEY_ID")
+  let secret = setting("AWS_SECRET_ACCESS_KEY")
+  if key == "" and secret == "" {
+    return none
+  }
+  if key == "" or secret == "" {
+    return Invalid("aws: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY go together: one is set, not the other")
+  }
+  Credentials(key, secret, setting("AWS_SESSION_TOKEN"), 0, "environment")
+}
+
+private fn from_web_identity_env(region: String) -> Credentials?! {
+  let file = setting("AWS_WEB_IDENTITY_TOKEN_FILE")
+  let role = setting("AWS_ROLE_ARN")
+  if file == "" or role == "" {
+    return none
+  }
+  web_identity(file, role, setting("AWS_ROLE_SESSION_NAME"), region)?
+}
+
+// ---------------------------------------------------------------- profiles
+
+private fn profile_name() -> String {
+  let p = setting("AWS_PROFILE")
+  if p != "" { p } else { "default" }
+}
+
+private fn home() -> String {
+  setting("HOME")
+}
+
+private fn credentials_file() -> String {
+  let f = setting("AWS_SHARED_CREDENTIALS_FILE")
+  if f != "" { f } else { "{home()}/.aws/credentials" }
+}
+
+private fn config_file() -> String {
+  let f = setting("AWS_CONFIG_FILE")
+  if f != "" { f } else { "{home()}/.aws/config" }
+}
+
+/*
+  A profile's settings: ~/.aws/credentials' [name] first, then
+  ~/.aws/config's [profile name] ([default] for the default). none if
+  neither has it.
+*/
+fn profile(name: String) -> Map[String, String]? {
+  let creds = ini_section(fs.read(credentials_file()) catch e { "" }, name)
+  let cfg = ini_section(fs.read(config_file()) catch e { "" }, if name == "default" { "default" } else { "profile {name}" })
+  match creds {
+    none -> return cfg
+    some(c) -> {
+      match cfg {
+        none -> return c
+        some(more) -> {
+          var all = more
+          for k in c.keys() {
+            all[k] = c[k] ?? ""
+          }
+          return all
+        }
+      }
+    }
+  }
+}
+
+/*
+  A profile's credentials. `depth` counts roles assumed through
+  source_profile, which may not go round in a circle.
+*/
+private fn from_profile(name: String, region: String, depth: Int) -> Credentials?! {
+  if depth > 5 {
+    return Invalid("aws: profile {name}: source_profile goes round in a circle")
+  }
+  let p = match profile(name) {
+    some(v) -> v
+    none -> {
+      return none
+    }
+  }
+
+  let key = p["aws_access_key_id"] ?? ""
+  let secret = p["aws_secret_access_key"] ?? ""
+
+  // A role assumed with another profile's credentials, or with a web
+  // identity token.
+  let role = p["role_arn"] ?? ""
+  if role != "" {
+    let token_file = p["web_identity_token_file"] ?? ""
+    if token_file != "" {
+      return web_identity(token_file, role, p["role_session_name"] ?? "", region)?
+    }
+    let source = p["source_profile"] ?? ""
+    var base: Credentials? = none
+    if source != "" and source != name {
+      base = from_profile(source, region, depth + 1)?
+    } else if source == name and key != "" {
+      base = Credentials(key, secret, p["aws_session_token"] ?? "", 0, "profile {name}")
+    } else {
+      match p["credential_source"] ?? "" {
+        "Environment" -> base = from_environment()?
+        "EcsContainer" -> base = from_container()?
+        "Ec2InstanceMetadata" -> base = from_ec2()?
+        "" -> return Invalid("aws: profile {name} has role_arn without source_profile, credential_source or web_identity_token_file")
+        _ -> return Invalid("aws: profile {name}: credential_source {p["credential_source"] ?? ""} isn't one AWS knows (Environment, EcsContainer, Ec2InstanceMetadata)")
+      }
+    }
+    let with = match base {
+      some(v) -> v
+      none -> {
+        return Unauthorized("aws: profile {name}: no credentials to assume {role} with")
+      }
+    }
+    return assume_role(with, role, p, region)?
+  }
+
+  if key != "" {
+    if secret == "" {
+      return Invalid("aws: profile {name} has aws_access_key_id without aws_secret_access_key")
+    }
+    return Credentials(key, secret, p["aws_session_token"] ?? "", 0, "profile {name}")
+  }
+
+  // IAM Identity Center (SSO): a token from `aws sso login`.
+  if (p["sso_account_id"] ?? "") != "" {
+    return sso(name, p)?
+  }
+
+  // A program that prints credentials: BinX can't run other programs yet.
+  if (p["credential_process"] ?? "") != "" {
+    return Invalid("aws: profile {name} uses credential_process, which this package can't run yet: use keys, SSO or a role")
+  }
+  none
+}
+
+// ---------------------------------------------------------------- SSO
+
+/*
+  IAM Identity Center: the token `aws sso login` saved in
+  ~/.aws/sso/cache, exchanged for the account and role's credentials.
+  The profile names an sso_session (whose [sso-session name] section in
+  ~/.aws/config has sso_start_url and sso_region), or the older
+  sso_start_url and sso_region directly.
+*/
+private fn sso(name: String, p: Map[String, String]) -> Credentials! {
+  var start = p["sso_start_url"] ?? ""
+  var region = p["sso_region"] ?? ""
+  var cache_key = start
+  let session = p["sso_session"] ?? ""
+  if session != "" {
+    let s = match ini_section(fs.read(config_file()) catch e { "" }, "sso-session {session}") {
+      some(v) -> v
+      none -> {
+        return Invalid("aws: profile {name} names sso_session {session}, which ~/.aws/config doesn't have")
+      }
+    }
+    start = s["sso_start_url"] ?? start
+    region = s["sso_region"] ?? region
+    cache_key = session
+  }
+  if region == "" or cache_key == "" {
+    return Invalid("aws: profile {name} needs sso_region and sso_start_url (or an sso_session)")
+  }
+
+  let file = "{home()}/.aws/sso/cache/{crypto.sha1(cache_key.to_bytes()).hex()}.json"
+  let cached: SsoToken? = json.decode(fs.read(file) catch e {
+    return Unauthorized("aws: profile {name}: no SSO login found: run `aws sso login --profile {name}`")
+  })
+  let token = match cached {
+    some(v) -> v
+    none -> {
+      return Unauthorized("aws: profile {name}: the SSO login in {file} can't be read: run `aws sso login --profile {name}`")
+    }
+  }
+  // Within 5 minutes of expiring: refreshed with the login's refresh
+  // token, as the AWS CLI does, and saved for the next program.
+  var access = token.accessToken
+  let expires = parse_time(token.expiresAt)
+  if expires - wall_ms() < 300_000 {
+    match refresh_sso(token, region, file) {
+      ok(t) -> access = t
+      err(e) -> {
+        if expires <= wall_ms() {
+          return Unauthorized("aws: profile {name}: the SSO login has expired: run `aws sso login --profile {name}`", {"refresh": e.message})
+        }
+      }
+    }
+  }
+
+  let url = "{endpoint_for("sso", region, "portal.sso")}/federation/credentials?account_id={uri_encode(p["sso_account_id"] ?? "")}&role_name={uri_encode(p["sso_role_name"] ?? "")}"
+  let r = http.with_headers({"x-amz-sso_bearer_token": access}).timeout(10_000).get(url) catch e {
+    return Unavailable("aws: SSO: {e.message}")
+  }
+  if r.code != 200 {
+    return status_failure("aws: SSO for profile {name}", r)
+  }
+  let got: SsoAnswer? = json.decode(r.body)
+  let c = match got {
+    some(v) -> v
+    none -> {
+      return Failed("aws: SSO's answer can't be read")
+    }
+  }
+  Credentials(c.roleCredentials.accessKeyId, c.roleCredentials.secretAccessKey, c.roleCredentials.sessionToken, c.roleCredentials.expiration, "sso {name}")
+}
+
+// The login `aws sso login` saved: its token, and what refreshes it.
+type SsoToken {
+  accessToken: String
+  expiresAt: String
+  refreshToken: String?
+  clientId: String?
+  clientSecret: String?
+  registrationExpiresAt: String?
+  region: String?
+  startUrl: String?
+}
+
+type SsoRefreshed {
+  accessToken: String
+  expiresIn: Int
+  refreshToken: String?
+}
+
+/*
+  A new SSO token for an old one: IAM Identity Center's OIDC CreateToken
+  with the refresh token, written back to the cache file (with only the
+  fields it had, as the AWS CLI writes them). Gives the new token.
+*/
+private fn refresh_sso(t: SsoToken, region: String, file: String) -> String! {
+  let refresh = t.refreshToken ?? ""
+  let client = t.clientId ?? ""
+  let secret = t.clientSecret ?? ""
+  if refresh == "" or client == "" or secret == "" {
+    return Unauthorized("aws: the SSO login can't be refreshed: it has no refresh token")
+  }
+  let registered = parse_time(t.registrationExpiresAt ?? "")
+  if registered > 0 and registered <= wall_ms() {
+    return Unauthorized("aws: the SSO login can't be refreshed: its client registration has expired")
+  }
+
+  let body = "\{\"clientId\":{json.encode(client)},\"clientSecret\":{json.encode(secret)},\"grantType\":\"refresh_token\",\"refreshToken\":{json.encode(refresh)}}"
+  let r = http.with_body(body, "application/json").timeout(10_000).send("POST", "{endpoint_for("sso-oidc", region, "oidc")}/token") catch e {
+    return Unavailable("aws: SSO OIDC: {e.message}")
+  }
+  if r.code != 200 {
+    return status_failure("aws: refreshing the SSO login", r)
+  }
+  let got: SsoRefreshed? = json.decode(r.body)
+  let n = match got {
+    some(v) -> v
+    none -> return Failed("aws: SSO OIDC's answer can't be read")
+  }
+
+  var fields: List[String] = []
+  fields.push("\"accessToken\":{json.encode(n.accessToken)}")
+  fields.push("\"expiresAt\":{json.encode(time.from_unix_ms(wall_ms() + n.expiresIn * 1000).utc().format("YYYY-MM-DD[T]HH:mm:ss[Z]"))}")
+  fields.push("\"refreshToken\":{json.encode(n.refreshToken ?? refresh)}")
+  fields.push("\"clientId\":{json.encode(client)}")
+  fields.push("\"clientSecret\":{json.encode(secret)}")
+  for pair in [["registrationExpiresAt", t.registrationExpiresAt ?? ""], ["region", t.region ?? ""], ["startUrl", t.startUrl ?? ""]] {
+    if pair[1] != "" {
+      fields.push("{json.encode(pair[0])}:{json.encode(pair[1])}")
+    }
+  }
+  // Saving can fail (a read-only home): the new token still works now.
+  fs.write(file, "\{{fields.join(",")}}") catch e {}
+  n.accessToken
+}
+
+type SsoAnswer {
+  roleCredentials: SsoCredentials
+}
+
+type SsoCredentials {
+  accessKeyId: String
+  secretAccessKey: String
+  sessionToken: String
+  expiration: Int
+}
+
+// ---------------------------------------------------------------- STS: roles
+
+/*
+  Exchanges a web identity token (a file a platform keeps fresh) for a
+  role's temporary credentials: STS AssumeRoleWithWebIdentity, which
+  needs no signature.
+*/
+private fn web_identity(file: String, role: String, session_name: String, region: String) -> Credentials! {
+  let token = fs.read(file) catch e {
+    return Unauthorized("aws: the web identity token {file} can't be read: {e.message}")
+  }
+  let name = if session_name != "" { session_name } else { "binx-{wall_ms()}" }
+  let query = "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn={uri_encode(role)}&RoleSessionName={uri_encode(name)}&WebIdentityToken={uri_encode(token.trim())}"
+  let r = http.with_body(query, "application/x-www-form-urlencoded").timeout(10_000).send("POST", endpoint_for("sts", sts_region(region), "sts")) catch e {
+    return Unavailable("aws: STS: {e.message}")
+  }
+  sts_credentials(r, "web identity {role}")
+}
+
+// Assumes `role` with `base` credentials: STS AssumeRole, signed.
+private fn assume_role(base: Credentials, role: String, p: Map[String, String], region: String) -> Credentials! {
+  let name = p["role_session_name"] ?? "binx-{wall_ms()}"
+  var query = "Action=AssumeRole&Version=2011-06-15&RoleArn={uri_encode(role)}&RoleSessionName={uri_encode(name)}"
+  let external = p["external_id"] ?? ""
+  if external != "" {
+    query = query + "&ExternalId={uri_encode(external)}"
+  }
+  let duration = p["duration_seconds"] ?? ""
+  if duration != "" {
+    query = query + "&DurationSeconds={uri_encode(duration)}"
+  }
+  let mfa = p["mfa_serial"] ?? ""
+  if mfa != "" {
+    return Invalid("aws: the role {role} needs an MFA code (mfa_serial), which a program can't type: use credentials that don't")
+  }
+
+  let r_region = sts_region(region)
+  let url = endpoint_for("sts", r_region, "sts")
+  let body = query.to_bytes()
+  let headers = sign("POST", url, {"content-type": "application/x-www-form-urlencoded"}, body, "sts", r_region, base, time.now())
+  let r = http.with_headers(headers).with_bytes(body, "application/x-www-form-urlencoded").timeout(10_000).send("POST", url) catch e {
+    return Unavailable("aws: STS: {e.message}")
+  }
+  sts_credentials(r, "role {role}")
+}
+
+// STS from the region, or the global endpoint's region.
+private fn sts_region(region: String) -> String {
+  if region != "" { region } else { "us-east-1" }
+}
+
+private fn sts_credentials(r: http.Response, source: String) -> Credentials! {
+  if r.code != 200 {
+    let code = xml_tag(r.body, "Code")
+    let message = xml_tag(r.body, "Message")
+    let text = "aws: STS refused {source}: {if message != "" { message } else { "status {r.code}" }}"
+    return kind_of(code, r.code, text, {"code": code, "status": "{r.code}"})
+  }
+  let key = xml_tag(r.body, "AccessKeyId")
+  if key == "" {
+    return Failed("aws: STS's answer has no credentials")
+  }
+  Credentials(key, xml_tag(r.body, "SecretAccessKey"), xml_tag(r.body, "SessionToken"), parse_time(xml_tag(r.body, "Expiration")), source)
+}
+
+// ---------------------------------------------------------------- containers and EC2
+
+/*
+  ECS tasks and EKS Pod Identity: a local address that gives the task's
+  credentials, with a token when the platform sets one.
+*/
+private fn from_container() -> Credentials?! {
+  let relative = setting("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+  let full = setting("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+  var url = ""
+  if relative != "" {
+    url = "http://169.254.170.2{relative}"
+  } else if full != "" {
+    url = full
+  } else {
+    return none
+  }
+
+  var token = setting("AWS_CONTAINER_AUTHORIZATION_TOKEN")
+  let token_file = setting("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")
+  if token_file != "" {
+    token = (fs.read(token_file) catch e {
+      return Unauthorized("aws: the container's token {token_file} can't be read: {e.message}")
+    }).trim()
+  }
+  var headers: Map[String, String] = {}
+  if token != "" {
+    headers["Authorization"] = token
+  }
+
+  let r = http.with_headers(headers).timeout(2_000).get(url) catch e {
+    return Unavailable("aws: the container's credentials: {e.message}")
+  }
+  if r.code != 200 {
+    return status_failure("aws: the container's credentials", r)
+  }
+  role_credentials(r.body, "container")?
+}
+
+/*
+  An EC2 instance's role, through the instance metadata service, version
+  2: a session token first (PUT), then the role's name, then its
+  credentials.
+*/
+private fn from_ec2() -> Credentials?! {
+  if setting("AWS_EC2_METADATA_DISABLED").lower() == "true" {
+    return none
+  }
+  let base = imds_base()
+  let token = match imds_token(base) {
+    some(v) -> v
+    none -> {
+      return none
+    }
+  }
+  let headers = imds_headers(token)
+
+  let roles = http.with_headers(headers).timeout(1_000).get("{base}/latest/meta-data/iam/security-credentials/") catch e { return none }
+  if roles.code != 200 {
+    return none
+  }
+  let role = roles.body.trim().split("\n")[0]
+  if role == "" {
+    return none
+  }
+  let r = http.with_headers(headers).timeout(1_000).get("{base}/latest/meta-data/iam/security-credentials/{role}") catch e {
+    return Unavailable("aws: EC2's instance metadata: {e.message}")
+  }
+  if r.code != 200 {
+    return status_failure("aws: EC2's instance metadata", r)
+  }
+  role_credentials(r.body, "ec2 {role}")?
+}
+
+private fn imds_base() -> String {
+  let b = setting("AWS_EC2_METADATA_SERVICE_ENDPOINT")
+  if b == "" {
+    return "http://169.254.169.254"
+  }
+  if b.ends_with("/") { b.slice(0, b.len() - 1) } else { b }
+}
+
+/*
+  IMDSv2's session token: none when there's no metadata service (not on
+  EC2), quickly. "" when the service answers but gives no tokens (403,
+  404 or 405: an old setup, or a proxy in the way): the SDKs then fall
+  back to IMDSv1, without a token, unless AWS_EC2_METADATA_V1_DISABLED is
+  true.
+*/
+private fn imds_token(base: String) -> String? {
+  let r = http.with_headers({"X-aws-ec2-metadata-token-ttl-seconds": "21600"}).timeout(1_000).send("PUT", "{base}/latest/api/token") catch e {
+    return none
+  }
+  if r.code == 200 {
+    return r.body.trim()
+  }
+  if (r.code == 403 or r.code == 404 or r.code == 405) and setting("AWS_EC2_METADATA_V1_DISABLED").lower() != "true" {
+    return ""
+  }
+  none
+}
+
+private fn imds_headers(token: String) -> Map[String, String] {
+  if token == "" {
+    return {}
+  }
+  { "X-aws-ec2-metadata-token": token }
+}
+
+// The JSON containers and EC2 give: AccessKeyId, SecretAccessKey, Token,
+// Expiration.
+private fn role_credentials(body: String, source: String) -> Credentials! {
+  let got: RoleCredentials? = json.decode(body)
+  let c = match got {
+    some(v) -> v
+    none -> {
+      return Failed("aws: the {source} credentials can't be read")
+    }
+  }
+  Credentials(c.AccessKeyId, c.SecretAccessKey, c.Token ?? "", parse_time(c.Expiration ?? ""), source)
+}
+
+type RoleCredentials {
+  AccessKeyId: String
+  SecretAccessKey: String
+  Token: String?
+  Expiration: String?
+}
+
+// ================================================================ regions
+
+/*
+  The region, as the SDKs find it: AWS_REGION, AWS_DEFAULT_REGION, the
+  profile's `region`, then the EC2 instance's own. "" if none says.
+*/
+fn find_region() -> String {
+  for name in ["AWS_REGION", "AWS_DEFAULT_REGION"] {
+    let r = setting(name)
+    if r != "" {
+      return r
+    }
+  }
+  match profile(profile_name()) {
+    some(p) -> {
+      let r = (p["region"] ?? "").trim()
+      if r != "" {
+        return r
+      }
+    }
+    none -> {}
+  }
+  if setting("AWS_EC2_METADATA_DISABLED").lower() == "true" {
+    return ""
+  }
+  let base = imds_base()
+  let token = match imds_token(base) {
+    some(v) -> v
+    none -> {
+      return ""
+    }
+  }
+  let r = http.with_headers(imds_headers(token)).timeout(1_000).get("{base}/latest/meta-data/placement/region") catch e { return "" }
+  if r.code == 200 { r.body.trim() } else { "" }
+}
+
+/*
+  A service's address in a region: AWS_ENDPOINT_URL_<SERVICE> (SQS, STS,
+  SSO...) or AWS_ENDPOINT_URL when set (for LocalStack, ElasticMQ or a
+  proxy), else AWS's own: https://sqs.ca-central-1.amazonaws.com, with
+  .amazonaws.com.cn in China, FIPS endpoints with AWS_USE_FIPS_ENDPOINT
+  and IPv6 ones with AWS_USE_DUALSTACK_ENDPOINT. `host` is the service's
+  name in the address (sqs, sts, portal.sso).
+*/
+fn endpoint_for(service: String, region: String, host: String) -> String {
+  resolve_endpoint(service, region, host, configured_endpoints())
+}
+
+/*
+  The order the SDKs follow: the service's own environment variable,
+  AWS_ENDPOINT_URL, the profile's `services` section, the profile's
+  endpoint_url, then AWS's own address. AWS_IGNORE_CONFIGURED_ENDPOINT_URLS
+  (or the profile's ignore_configured_endpoint_urls) set to true skips
+  all but AWS's own. `configured` is what the profile says (see
+  configured_endpoints).
+*/
+private fn resolve_endpoint(service: String, region: String, host: String, configured: Map[String, String]) -> String {
+  let ignore = setting("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS").lower() == "true" or (configured["ignore"] ?? "") == "true"
+  if not ignore {
+    let own = setting("AWS_ENDPOINT_URL_{service.upper().replace("-", "_")}")
+    if own != "" {
+      return trim_slash(own)
+    }
+    let any = setting("AWS_ENDPOINT_URL")
+    if any != "" {
+      return trim_slash(any)
+    }
+    match configured["service {service.lower().replace("-", "_")}"] {
+      some(u) -> return trim_slash(u)
+      none -> {}
+    }
+    match configured["all"] {
+      some(u) -> return trim_slash(u)
+      none -> {}
+    }
+  }
+
+  let fips = setting("AWS_USE_FIPS_ENDPOINT").lower() == "true"
+  let dual = setting("AWS_USE_DUALSTACK_ENDPOINT").lower() == "true"
+  let name = if fips { "{host}-fips" } else { host }
+  if dual {
+    return "https://{name}.{region}.api.aws"
+  }
+  let domain = if region.starts_with("cn-") { "amazonaws.com.cn" } else { "amazonaws.com" }
+  "https://{name}.{region}.{domain}"
+}
+
+/*
+  What the profile says about addresses, read once per session:
+  "all" for its endpoint_url, "service sqs" for each service in its
+  `services` section, and "ignore" for ignore_configured_endpoint_urls.
+*/
+private fn configured_endpoints() -> Map[String, String] {
+  var out: Map[String, String] = {}
+  let p = match profile(profile_name()) {
+    some(v) -> v
+    none -> return out
+  }
+  let all = (p["endpoint_url"] ?? "").trim()
+  if all != "" {
+    out["all"] = all
+  }
+  if (p["ignore_configured_endpoint_urls"] ?? "").lower() == "true" {
+    out["ignore"] = "true"
+  }
+  let services = (p["services"] ?? "").trim()
+  if services != "" {
+    let section = ini_section(fs.read(config_file()) catch e { "" }, "services {services}") ?? {}
+    for key in section.keys() {
+      if key.ends_with(".endpoint_url") {
+        out["service {key.slice(0, key.len() - 13)}"] = section[key] ?? ""
+      }
+    }
+  }
+  out
+}
+
+private fn trim_slash(s: String) -> String {
+  if s.ends_with("/") { s.slice(0, s.len() - 1) } else { s }
+}
+
+// ================================================================ sessions
+
+/*
+  What a package keeps to call AWS: the region, and credentials kept
+  fresh. Temporary credentials (roles, SSO, containers, EC2) are fetched
+  again 5 minutes before they expire, by one process for every process
+  that shares the session, so a busy program asks once.
+*/
+type Session {
+  region: String
+  keeper: Channel[Ask]?
+  fixed: Credentials?
+
+  // What the profile says about addresses (see configured_endpoints).
+  endpoints: Map[String, String]
+
+  // Time limits and retries for `call_json`.
+  timeout_ms: Int
+  attempts: Int
+
+  // Who hears about each call (see `traced`): none for nobody.
+  tracer: Tracer?
+
+  // The same session in another region.
+  fn in_region(self, region: String) -> Session {
+    var s = self
+    s.region = region
+    s
+  }
+
+  // The same session with credentials given directly.
+  fn with_credentials(self, c: Credentials) -> Session {
+    var s = self
+    s.fixed = c
+    s.keeper = none
+    s
+  }
+
+  // Each call waits at most `ms` milliseconds per attempt (30 seconds by
+  // default).
+  fn with_timeout(self, ms: Int) -> Session {
+    var s = self
+    s.timeout_ms = if ms > 0 { ms } else { 30_000 }
+    s
+  }
+
+  // How many times a call is tried in all when it fails in a way worth
+  // trying again (throttled, a server error, the network): 3 by default,
+  // as the SDKs' standard mode. 1 tries once.
+  fn with_attempts(self, n: Int) -> Session {
+    var s = self
+    s.attempts = if n > 0 { n } else { 1 }
+    s
+  }
+
+  // A copy whose calls are reported to `start` and `end` (see Tracer).
+  fn traced(self, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Session {
+    var s = self
+    s.tracer = Tracer(start, end)
+    s
+  }
+
+  // The credentials to sign with now.
+  fn credentials(self) -> Credentials! {
+    match self.fixed {
+      some(c) -> return c
+      none -> {}
+    }
+    match self.keeper {
+      none -> Unauthorized("aws: this session has no credentials")
+      some(box) -> {
+        let reply: Channel[Credentials!] = channel()
+        box.send(Fetch(reply))
+        reply.receive() ?? Unauthorized("aws: the credentials' process ended")
+      }
+    }
+  }
+
+  /*
+    Calls a JSON-protocol API (SQS, DynamoDB, CloudWatch Logs...):
+    `target` is the operation, like "AmazonSQS.SendMessage", and `body`
+    its JSON. Gives the answer's JSON. Throttling, server errors and
+    network failures are tried again, with growing pauses (100 ms, then
+    200, 400..., up to 20 s, part random), as the SDKs do.
+  */
+  // A service's address for this session (see resolve_endpoint).
+  fn endpoint(self, service: String, host: String) -> String {
+    resolve_endpoint(service, self.region, host, self.endpoints)
+  }
+
+  fn call_json(self, service: String, target: String, body: String) -> String! {
+    let url = self.endpoint(service, service)
+    let op = target.split(".")[target.split(".").len() - 1]
+    let token = trace_start(self, service, op, url)
+
+    var attempt = 1
+    var skew_ms = 0
+    while true {
+      let r = self.try_json(service, url, target, body, skew_ms) catch e {
+        // This computer's clock is off: AWS refuses signatures more than
+        // 5 minutes from its own time. Its Date header says by how much:
+        // signed again with that, at once (once per call), as the SDKs do.
+        let server = server_time(e.fields["server_date"] ?? "")
+        if skew_ms == 0 and server > 0 and is_skew(e.fields["code"] ?? "") {
+          let off = server - wall_ms()
+          if off > 240_000 or off < -240_000 {
+            skew_ms = off
+            continue
+          }
+        }
+        if attempt >= self.attempts or not worth_retrying(e) {
+          trace_end(self, token, e, attempt)
+          return e
+        }
+        time.sleep(backoff(attempt))
+        attempt += 1
+        continue
+      }
+      trace_end_ok(self, token, attempt)
+      return r
+    }
+  }
+
+  private fn try_json(self, service: String, url: String, target: String, body: String, skew_ms: Int) -> String! {
+    let creds = self.credentials()?
+    let data = body.to_bytes()
+    var headers = sign("POST", "{url}/", {"content-type": "application/x-amz-json-1.0", "x-amz-target": target}, data, service, self.region, creds, time.from_unix_ms(wall_ms() + skew_ms))
+    headers["x-amz-target"] = target
+
+    let r = http.with_headers(headers).with_bytes(data, "application/x-amz-json-1.0").timeout(self.timeout_ms).send("POST", "{url}/") catch e {
+      return Unavailable("aws: {service}: {e.message}", {"retry": "yes"})
+    }
+    if r.code == 200 {
+      return r.body
+    }
+    json_failure(service, r)
+  }
+}
+
+/*
+  A session with the region and credentials found as the AWS SDKs find
+  them (see find_region and find_credentials). The credentials are looked
+  for now, so a program without any fails here, not on its first call.
+*/
+fn session() -> Session! {
+  let region = find_region()
+  if region == "" {
+    return Invalid("aws: no region: set AWS_REGION (like ca-central-1), or `region` in the profile")
+  }
+  session_in(region)
+}
+
+// `session` in a region given directly.
+fn session_in(region: String) -> Session! {
+  let first = find_credentials(region)?
+  let attempts = max_attempts()?
+  if first.expires_ms == 0 {
+    return Session(region, none, first, configured_endpoints(), 30_000, attempts, none)
+  }
+  let box: Channel[Ask] = channel()
+  spawn keep(box, region, first)
+  Session(region, box, none, configured_endpoints(), 30_000, attempts, none)
+}
+
+// A session with credentials given directly: no credentials are looked
+// for (the profile's addresses still count).
+fn session_with(region: String, c: Credentials) -> Session {
+  Session(region, none, c, configured_endpoints(), 30_000, 3, none)
+}
+
+// AWS_MAX_ATTEMPTS, or the profile's max_attempts, as the SDKs read
+// them: 3 if neither says.
+private fn max_attempts() -> Int! {
+  var text = setting("AWS_MAX_ATTEMPTS")
+  if text == "" {
+    match profile(profile_name()) {
+      some(p) -> text = (p["max_attempts"] ?? "").trim()
+      none -> {}
+    }
+  }
+  if text == "" {
+    return 3
+  }
+  match text.to_int() {
+    some(n) -> {
+      if n < 1 {
+        return Invalid("aws: max_attempts is at least 1, not {n}")
+      }
+      return n
+    }
+    none -> return Invalid("aws: max_attempts is a number, not {text}")
+  }
+}
+
+enum Ask {
+  Fetch(reply: Channel[Credentials!])
+}
+
+// Keeps the credentials, and fetches them again when they're 5 minutes
+// from expiring.
+private fn keep(box: Channel[Ask], region: String, first: Credentials) {
+  var current = first
+  for ask in box {
+    match ask {
+      Fetch(reply) -> {
+        if current.expires_ms > 0 and current.expires_ms - wall_ms() < 300_000 {
+          match find_credentials(region) {
+            ok(c) -> current = c
+            err(e) -> {
+              // Not expired yet: the old ones still work meanwhile.
+              if current.expires_ms <= wall_ms() {
+                reply.send(e)
+                continue
+              }
+            }
+          }
+        }
+        reply.send(current)
+      }
+    }
+  }
+}
+
+// ================================================================ calling
+
+// Throttling, a server error, the network: worth another try.
+private fn worth_retrying(e: Error) -> Bool {
+  match e.fields["retry"] {
+    some(_) -> true
+    none -> false
+  }
+}
+
+// The pause before attempt `n` + 1: 100 ms doubled each time, up to 20 s,
+// a random part of it ("full jitter").
+private fn backoff(n: Int) -> Int {
+  var top = 100
+  for _ in 1..n {
+    top = top * 2
+    if top > 20_000 {
+      top = 20_000
+    }
+  }
+  math_random(top)
+}
+
+private fn math_random(top: Int) -> Int {
+  let b = crypto.random_bytes(2)
+  ((b.byte(0) << 8) | b.byte(1)) % (top + 1)
+}
+
+/*
+  A JSON-protocol error: {"__type": "com.amazonaws.sqs#QueueDoesNotExist",
+  "message": "..."}, as a failure of the right kind, with its code in the
+  field `code` and AWS's request id in `request_id`.
+*/
+private fn json_failure(service: String, r: http.Response) -> Error {
+  let got: AwsError? = json.decode(r.body)
+  var code = ""
+  var message = ""
+  match got {
+    some(e) -> {
+      let t = e.__type ?? ""
+      let at = t.find("#") ?? -1
+      code = if at >= 0 { t.slice(at + 1, t.len()) } else { t }
+      message = e.message ?? (e.Message ?? "")
+    }
+    none -> {}
+  }
+  // SQS also says its older error code, which its documentation uses.
+  let query_error = r.header_of("x-amzn-query-error") ?? ""
+  var fields = {"code": code, "status": "{r.code}", "request_id": r.header_of("x-amzn-requestid") ?? "", "server_date": r.header_of("date") ?? ""}
+  if query_error != "" {
+    fields["query_code"] = query_error.split(";")[0]
+  }
+  let text = "aws: {service}: {if message != "" { message } else { "status {r.code}" }}{if code != "" { " [{code}]" } else { "" }}"
+  kind_of(code, r.code, text, fields)
+}
+
+type AwsError {
+  __type: String?
+  message: String?
+  Message: String?
+}
+
+private fn status_failure(what: String, r: http.Response) -> Error {
+  kind_of("", r.code, "{what}: status {r.code}", {"status": "{r.code}"})
+}
+
+/*
+  A failure's kind, from AWS's error code and the HTTP status:
+
+    Unauthorized    the credentials are wrong or expired
+    Forbidden       they're right, but not allowed this
+    NotFound        what was named doesn't exist (a queue)
+    Conflict        it exists already, or something else is under way
+    Invalid         a parameter isn't right
+    Unavailable     throttled, or AWS's side failed: tried again first
+    Failed          anything else
+*/
+private fn kind_of(code: String, status: Int, text: String, fields: Map[String, String]) -> Error {
+  var out: Error? = none
+  raise_kind(code, status, text, fields) catch e { out = e }
+  out ?? panic("aws: no failure")
+}
+
+private fn raise_kind(code: String, status: Int, text: String, fields: Map[String, String]) -> ! {
+  if is_throttling(code) or status == 429 or status >= 500 {
+    var f = fields
+    f["retry"] = "yes"
+    return Unavailable(text, f)
+  }
+  if code == "UnrecognizedClientException" or code == "InvalidClientTokenId" or code == "ExpiredToken" or code == "ExpiredTokenException" or code == "SignatureDoesNotMatch" or code == "IncompleteSignature" or code == "MissingAuthenticationToken" or code == "InvalidSignatureException" or status == 401 {
+    return Unauthorized(text, fields)
+  }
+  if code == "AccessDenied" or code == "AccessDeniedException" or code == "KMS.AccessDeniedException" or status == 403 {
+    return Forbidden(text, fields)
+  }
+  if code.ends_with("DoesNotExist") or code.ends_with("NotFound") or code.ends_with("NotFoundException") or status == 404 {
+    return NotFound(text, fields)
+  }
+  if code.ends_with("Exists") or code.ends_with("InProgress") or code.ends_with("AlreadyExists") or code == "ConditionalCheckFailedException" or status == 409 {
+    return Conflict(text, fields)
+  }
+  if status >= 400 and status < 500 {
+    return Invalid(text, fields)
+  }
+  Failed(text, fields)
+}
+
+// The codes AWS gives for a signature from a clock that's off.
+private fn is_skew(code: String) -> Bool {
+  for c in ["RequestTimeTooSkewed", "RequestExpired", "RequestInTheFuture", "InvalidSignatureException", "SignatureDoesNotMatch", "AuthFailure"] {
+    if code == c {
+      return true
+    }
+  }
+  false
+}
+
+// An HTTP Date header ("Sun, 20 Dec 2026 15:04:05 GMT") in milliseconds
+// since 1970; 0 if there's none or it can't be read.
+private fn server_time(date: String) -> Int {
+  if date == "" {
+    return 0
+  }
+  let t = time.parse_format(date, "ddd, DD MMM YYYY HH:mm:ss [GMT]") catch e { return 0 }
+  t.unix_ms()
+}
+
+private fn is_throttling(code: String) -> Bool {
+  for t in ["Throttling", "ThrottlingException", "ThrottledException", "RequestThrottledException", "TooManyRequestsException", "ProvisionedThroughputExceededException", "TransactionInProgressException", "RequestLimitExceeded", "BandwidthLimitExceeded", "LimitExceededException", "RequestThrottled", "SlowDown", "PriorRequestNotComplete", "EC2ThrottledException", "RequestTimeout", "RequestTimeoutException", "InternalError", "InternalFailure", "ServiceUnavailable", "KMS.ThrottlingException"] {
+    if code == t {
+      return true
+    }
+  }
+  false
+}
+
+// ---------------------------------------------------------------- tracing
+
+/*
+  What `traced` reports. For each call, `start` gets OpenTelemetry's
+  attributes as name, value pairs:
+
+    rpc.system        "aws-api"
+    rpc.service       the service (sqs)
+    rpc.method        the operation (SendMessage)
+    cloud.region      the region
+    server.address    the endpoint
+
+  and gives back a token, handed to `end` with what happened:
+  `aws.request_id` and `http.response.status_code` when AWS answered,
+  `aws.attempts` when it took more than one, and `error.type` and
+  `error.message` when it failed.
+*/
+type Tracer {
+  start: fn(List[String]) -> String
+  end: fn(String, List[String])
+}
+
+private fn trace_start(s: Session, service: String, op: String, url: String) -> String {
+  match s.tracer {
+    none -> ""
+    some(t) -> {
+      let start = t.start
+      start(["rpc.system", "aws-api", "rpc.service", service, "rpc.method", op, "cloud.region", s.region, "server.address", url])
+    }
+  }
+}
+
+private fn trace_end_ok(s: Session, token: String, attempts: Int) {
+  match s.tracer {
+    none -> {}
+    some(t) -> {
+      let end = t.end
+      end(token, if attempts > 1 { ["aws.attempts", "{attempts}"] } else { [] })
+    }
+  }
+}
+
+private fn trace_end(s: Session, token: String, e: Error, attempts: Int) {
+  match s.tracer {
+    none -> {}
+    some(t) -> {
+      let end = t.end
+      var attrs = ["error.type", e.fields["code"] ?? "Unavailable", "error.message", e.message]
+      let id = e.fields["request_id"] ?? ""
+      if id != "" {
+        attrs.push("aws.request_id")
+        attrs.push(id)
+      }
+      let status = e.fields["status"] ?? ""
+      if status != "" {
+        attrs.push("http.response.status_code")
+        attrs.push(status)
+      }
+      if attempts > 1 {
+        attrs.push("aws.attempts")
+        attrs.push("{attempts}")
+      }
+      end(token, attrs)
+    }
+  }
+}
+
+// ================================================================ signing
+
+/*
+  Signs a request with Signature Version 4: gives the headers to send
+  with it (Authorization, X-Amz-Date, X-Amz-Security-Token for temporary
+  credentials, Host, and the `headers` given). `url` is the whole
+  address, query included; `now` is when, in any zone.
+*/
+fn sign(method: String, url: String, headers: Map[String, String], body: Bytes, service: String, region: String, c: Credentials, now: time.Time) -> Map[String, String] {
+  let u = parts_of(url)
+  let stamp = now.utc().format("YYYYMMDD[T]HHmmss[Z]")
+  let day = stamp.slice(0, 8)
+
+  var all: Map[String, String] = {}
+  for k in headers.keys() {
+    all[k.lower()] = (headers[k] ?? "").trim()
+  }
+  all["host"] = u.host
+  all["x-amz-date"] = stamp
+  if c.session_token != "" {
+    all["x-amz-security-token"] = c.session_token
+  }
+
+  let names = sorted(all.keys())
+  var canonical_headers = ""
+  for n in names {
+    canonical_headers = canonical_headers + "{n}:{collapse(all[n] ?? "")}\n"
+  }
+  let signed = names.join(";")
+
+  let request = "{method}\n{canonical_path(u.path)}\n{canonical_query(u.query)}\n{canonical_headers}\n{signed}\n{crypto.sha256(body).hex()}"
+  let scope = "{day}/{region}/{service}/aws4_request"
+  let to_sign = "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{crypto.sha256(request.to_bytes()).hex()}"
+
+  let k_date = crypto.hmac_sha256("AWS4{c.secret_key}".to_bytes(), day.to_bytes())
+  let k_region = crypto.hmac_sha256(k_date, region.to_bytes())
+  let k_service = crypto.hmac_sha256(k_region, service.to_bytes())
+  let k_signing = crypto.hmac_sha256(k_service, "aws4_request".to_bytes())
+  let signature = crypto.hmac_sha256(k_signing, to_sign.to_bytes()).hex()
+
+  all["authorization"] = "AWS4-HMAC-SHA256 Credential={c.access_key}/{scope}, SignedHeaders={signed}, Signature={signature}"
+  all
+}
+
+type UrlParts {
+  host: String
+  path: String
+  query: String
+}
+
+private fn parts_of(url: String) -> UrlParts {
+  var rest = url
+  let scheme = rest.find("://") ?? -1
+  if scheme >= 0 {
+    rest = rest.slice(scheme + 3, rest.len())
+  }
+  let slash = rest.find("/") ?? rest.len()
+  let host = rest.slice(0, slash)
+  var path = rest.slice(slash, rest.len())
+  var query = ""
+  let q = path.find("?") ?? -1
+  if q >= 0 {
+    query = path.slice(q + 1, path.len())
+    path = path.slice(0, q)
+  }
+  UrlParts(host, if path == "" { "/" } else { path }, query)
+}
+
+// Each segment URI-encoded (once more, as AWS does for every service but S3).
+private fn canonical_path(path: String) -> String {
+  var out: List[String] = []
+  for seg in path.split("/") {
+    out.push(uri_encode(uri_encode_keep(seg)))
+  }
+  out.join("/")
+}
+
+// A segment as sent: already %-encoded parts are kept, the rest encoded.
+private fn uri_encode_keep(s: String) -> String {
+  uri_decode(s)
+}
+
+// name=value pairs, each encoded, sorted by name then value.
+private fn canonical_query(query: String) -> String {
+  if query == "" {
+    return ""
+  }
+  var pairs: List[String] = []
+  for p in query.split("&") {
+    if p == "" {
+      continue
+    }
+    let at = p.find("=") ?? -1
+    let name = if at >= 0 { p.slice(0, at) } else { p }
+    let value = if at >= 0 { p.slice(at + 1, p.len()) } else { "" }
+    pairs.push("{uri_encode(uri_decode(name))}={uri_encode(uri_decode(value))}")
+  }
+  sorted(pairs).join("&")
+}
+
+private fn collapse(s: String) -> String {
+  var out = s.trim()
+  while out.contains("  ") {
+    out = out.replace("  ", " ")
+  }
+  out
+}
+
+// ================================================================ small pieces
+
+/*
+  URI encoding as AWS wants it: letters, digits and - _ . ~ as they are,
+  every other byte as %XX in capitals (a space is %20, never +).
+*/
+fn uri_encode(s: String) -> String {
+  let hexdigits = "0123456789ABCDEF"
+  var out = ""
+  for i in 0..s.len() {
+    let b = s.byte(i)
+    if (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 45 or b == 95 or b == 46 or b == 126 {
+      out = out + s.slice(i, i + 1)
+    } else {
+      out = out + "%" + hexdigits.slice(b >> 4, (b >> 4) + 1) + hexdigits.slice(b & 15, (b & 15) + 1)
+    }
+  }
+  out
+}
+
+// %XX back to bytes; anything else as it is.
+private fn uri_decode(s: String) -> String {
+  if not s.contains("%") {
+    return s
+  }
+  var out: List[Int] = []
+  var i = 0
+  while i < s.len() {
+    let b = s.byte(i)
+    if b == 37 and i + 2 < s.len() + 0 and hex_value(s.byte(i + 1)) >= 0 and hex_value(s.byte(i + 2)) >= 0 {
+      out.push(hex_value(s.byte(i + 1)) * 16 + hex_value(s.byte(i + 2)))
+      i += 3
+    } else {
+      out.push(b)
+      i += 1
+    }
+  }
+  (Bytes.from_list(out) ?? "".to_bytes()).to_string() ?? s
+}
+
+private fn hex_value(b: Int) -> Int {
+  if b >= 48 and b <= 57 {
+    return b - 48
+  }
+  if b >= 65 and b <= 70 {
+    return b - 55
+  }
+  if b >= 97 and b <= 102 {
+    return b - 87
+  }
+  -1
+}
+
+// Now, in milliseconds since 1970 (UTC): what AWS's expiry times count.
+private fn wall_ms() -> Int {
+  time.now().unix_ms()
+}
+
+// An ISO 8601 time ("2026-12-20T15:04:05Z") in milliseconds since 1970; 0
+// if there's none or it can't be read.
+private fn parse_time(s: String) -> Int {
+  if s == "" {
+    return 0
+  }
+  let t = time.parse(s) catch e { return 0 }
+  t.unix_ms()
+}
+
+/*
+  An INI file's section: `[name]`, then `key = value` lines until the
+  next section. Comments start with # or ;. none if there's no such
+  section.
+*/
+private fn ini_section(text: String, name: String) -> Map[String, String]? {
+  var found = false
+  var inside = false
+  var parent = ""
+  var out: Map[String, String] = {}
+  for raw in text.split("\n") {
+    let line = raw.trim()
+    if line == "" or line.starts_with("#") or line.starts_with(";") {
+      continue
+    }
+    if line.starts_with("[") and line.ends_with("]") {
+      inside = line.slice(1, line.len() - 1).trim() == name
+      if inside {
+        found = true
+      }
+      parent = ""
+      continue
+    }
+    if inside {
+      let at = line.find("=") ?? -1
+      if at > 0 {
+        let key = line.slice(0, at).trim().lower()
+        let value = line.slice(at + 1, line.len()).trim()
+        // An indented line under `key =` with no value: a nested
+        // setting, kept as "key.name" (the `services` sections).
+        let nested = raw.starts_with(" ") or raw.starts_with("\t")
+        if nested and parent != "" {
+          out["{parent}.{key}"] = value
+        } else {
+          out[key] = value
+          parent = if value == "" { key } else { "" }
+        }
+      }
+    }
+  }
+  if found { out } else { none }
+}
+
+// The text of the first <tag>...</tag> in an XML answer: "" if there's none.
+private fn xml_tag(xml: String, tag: String) -> String {
+  let open = "<{tag}>"
+  let at = xml.find(open) ?? -1
+  if at < 0 {
+    return ""
+  }
+  let rest = xml.slice(at + open.len(), xml.len())
+  let end = rest.find("</{tag}>") ?? -1
+  if end < 0 {
+    return ""
+  }
+  rest.slice(0, end).replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'")
+}
+
+// Strings in byte order (what AWS's canonical forms need).
+fn sorted(xs: List[String]) -> List[String] {
+  var out: List[String] = []
+  for x in xs {
+    var at = out.len()
+    for i in 0..out.len() {
+      if before(x, out[i]) {
+        at = i
+        break
+      }
+    }
+    var next: List[String] = []
+    for i in 0..out.len() {
+      if i == at {
+        next.push(x)
+      }
+      next.push(out[i])
+    }
+    if at == out.len() {
+      next.push(x)
+    }
+    out = next
+  }
+  out
+}
+
+private fn before(a: String, b: String) -> Bool {
+  let n = if a.len() < b.len() { a.len() } else { b.len() }
+  for i in 0..n {
+    if a.byte(i) != b.byte(i) {
+      return a.byte(i) < b.byte(i)
+    }
+  }
+  a.len() < b.len()
+}

@@ -1,0 +1,469 @@
+// Sessions and calls: regions, endpoints, the JSON protocol, AWS's errors
+// as failure kinds, retries, tracing, credentials kept fresh, and the
+// small pieces signing needs. Pretend servers from port 23651.
+
+import aws
+import env
+import fs
+import http
+import net
+import os
+import time
+
+// ================================================================ helpers
+
+fn clean() {
+  for name in ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_ENDPOINT_URL", "AWS_MAX_ATTEMPTS", "AWS_EC2_METADATA_SERVICE_ENDPOINT", "AWS_USE_FIPS_ENDPOINT", "AWS_USE_DUALSTACK_ENDPOINT", "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"] {
+    set(name, "")
+  }
+  set("HOME", "/nonexistent-binx-home")
+  set("AWS_EC2_METADATA_DISABLED", "true")
+}
+
+fn set(name: String, value: String) {
+  env.set(name, value) catch e { panic(e.message) }
+}
+
+fn pretend(port: Int, answers: List[http.Response]) -> Channel[String] {
+  pretend_dated(port, answers, channel(100))
+}
+
+// `pretend`, also sending each request's X-Amz-Date to `dates`.
+fn pretend_dated(port: Int, answers: List[http.Response], dates: Channel[String]) -> Channel[String] {
+  let seen: Channel[String] = channel(100)
+  let next: Channel[http.Response] = channel(100)
+  for a in answers {
+    next.send(a)
+  }
+  let l = net.listen(port) ?? panic("port {port} is taken")
+  spawn http.serve_on(l, 0, fn(req) => reply(req, seen, next, dates), http.Immediate, http.start_plain)
+  seen
+}
+
+fn reply(req: http.Request, seen: Channel[String], next: Channel[http.Response], dates: Channel[String]) -> http.Response {
+  seen.send("{req.header("x-amz-target") ?? "-"} {req.header("x-amz-security-token") ?? "-"} {req.body}")
+  dates.send(req.header("x-amz-date") ?? "-")
+  next.receive() ?? http.text("no more answers").status(500)
+}
+
+fn error_answer(status: Int, code: String) -> http.Response {
+  http.text("\{\"__type\":\"com.amazonaws.svc#{code}\",\"message\":\"it went wrong\"}").status(status).with_header("x-amzn-RequestId", "req-9")
+}
+
+// SQS also says its older error code, in a header.
+fn sqs_error_answer() -> http.Response {
+  http.text("\{\"__type\":\"com.amazonaws.sqs#QueueDoesNotExist\",\"message\":\"gone\"}").status(400).with_header("x-amzn-query-error", "AWS.SimpleQueueService.NonExistentQueue;Sender")
+}
+
+fn local(port: Int) -> aws.Session {
+  clean()
+  set("AWS_ENDPOINT_URL", "http://127.0.0.1:{port}")
+  aws.session_with("ca-central-1", aws.credentials("AKIA", "secret", ""))
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Conflict -> "Conflict"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Unavailable -> "Unavailable"
+    _ -> "Failed"
+  }
+}
+
+fn outcome(r: String!) -> String {
+  match r {
+    ok(v) -> v
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+// ================================================================ calls and failures
+
+fn test_a_call_and_its_answer() -> ! {
+  let seen = pretend(23651, [http.text("\{\"ok\":true}")])
+  let s = local(23651)
+  assert_eq(s.call_json("svc", "Svc_20250101.DoIt", "\{\"a\":1}")?, "\{\"ok\":true}")
+  assert_eq(seen.receive() ?? "", "Svc_20250101.DoIt - \{\"a\":1}")
+}
+
+fn test_every_error_has_its_kind() {
+  var answers: List[http.Response] = []
+  for code in ["UnrecognizedClientException", "AccessDeniedException", "ResourceNotFoundException", "ResourceInUse", "ValidationException"] {
+    answers.push(error_answer(400, code))
+  }
+  answers.push(http.text("").status(401))
+  answers.push(http.text("").status(403))
+  answers.push(http.text("").status(404))
+  answers.push(http.text("").status(409))
+  answers.push(http.text("not json").status(418))
+  answers.push(http.text("").status(302))
+  answers.push(http.text("\{\"__type\":\"NoHash\",\"Message\":\"capital M\"}").status(400))
+  pretend(23652, answers)
+  let s = local(23652).with_attempts(1)
+  var got: List[String] = []
+  for _ in 0..answers.len() {
+    got.push(outcome(s.call_json("svc", "T.Op", "\{}")))
+  }
+  assert_eq(got[0], "Unauthorized: aws: svc: it went wrong [UnrecognizedClientException]")
+  assert_eq(got[1], "Forbidden: aws: svc: it went wrong [AccessDeniedException]")
+  assert_eq(got[2], "NotFound: aws: svc: it went wrong [ResourceNotFoundException]")
+  assert_eq(got[3], "Invalid: aws: svc: it went wrong [ResourceInUse]")
+  assert_eq(got[4], "Invalid: aws: svc: it went wrong [ValidationException]")
+  assert_eq(got[5], "Unauthorized: aws: svc: status 401")
+  assert_eq(got[6], "Forbidden: aws: svc: status 403")
+  assert_eq(got[7], "NotFound: aws: svc: status 404")
+  assert_eq(got[8], "Conflict: aws: svc: status 409")
+  assert_eq(got[9], "Invalid: aws: svc: status 418")
+  assert_eq(got[10], "Failed: aws: svc: status 302")
+  assert_eq(got[11], "Invalid: aws: svc: capital M [NoHash]")
+}
+
+fn test_conflicts_by_their_codes() {
+  pretend(23653, [error_answer(400, "QueueNameExists"), error_answer(400, "PurgeQueueInProgress"), error_answer(400, "TableAlreadyExists"), error_answer(400, "ConditionalCheckFailedException")])
+  let s = local(23653).with_attempts(1)
+  for _ in 0..4 {
+    assert_eq(outcome(s.call_json("svc", "T.Op", "\{}")).starts_with("Conflict"), true)
+  }
+}
+
+fn test_throttling_and_server_errors_are_tried_again() -> ! {
+  pretend(23654, [error_answer(400, "ThrottlingException"), http.text("").status(429), http.text("").status(503), http.text("done")])
+  let s = local(23654).with_attempts(4)
+  assert_eq(s.call_json("svc", "T.Op", "\{}")?, "done")
+}
+
+fn test_attempts_run_out() {
+  pretend(23655, [error_answer(400, "SlowDown"), error_answer(500, "InternalError"), error_answer(400, "ValidationException")])
+  let s = local(23655).with_attempts(2)
+  let r = outcome(s.call_json("svc", "T.Op", "\{}"))
+  assert_eq(r, "Unavailable: aws: svc: it went wrong [InternalError]")
+  // A mistake isn't tried again.
+  assert_eq(outcome(s.with_attempts(5).call_json("svc", "T.Op", "\{}")).starts_with("Invalid"), true)
+  assert_eq(s.with_attempts(0).attempts, 1)
+}
+
+fn test_the_network_failing_is_tried_again_then_said() {
+  let s = local(23699).with_attempts(2).with_timeout(0)
+  assert_eq(s.timeout_ms, 30_000)
+  assert_eq(outcome(s.call_json("svc", "T.Op", "\{}")).starts_with("Unavailable: aws: svc: could not connect"), true)
+}
+
+// ================================================================ tracing
+
+fn start(attrs: List[String]) -> String {
+  "span[{attrs.join(",")}]"
+}
+
+fn ended(seen: Channel[String]) -> fn(String, List[String]) {
+  fn(token, attrs) => seen.send("{token} -> {attrs.join(",")}")
+}
+
+fn test_calls_are_traced() -> ! {
+  pretend(23656, [http.text("ok"), error_answer(400, "Throttling"), http.text("ok"), error_answer(404, "NoSuchThing")])
+  let seen: Channel[String] = channel(10)
+  let s = local(23656).traced(start, ended(seen))
+  s.call_json("sqs", "AmazonSQS.ListQueues", "\{}")?
+  assert_eq(seen.receive() ?? "", "span[rpc.system,aws-api,rpc.service,sqs,rpc.method,ListQueues,cloud.region,ca-central-1,server.address,http://127.0.0.1:23656] -> ")
+  s.call_json("sqs", "AmazonSQS.ListQueues", "\{}")?
+  assert_eq((seen.receive() ?? "").ends_with(" -> aws.attempts,2"), true)
+  s.with_attempts(1).call_json("sqs", "AmazonSQS.GetQueueUrl", "\{}") catch e { "" }
+  assert_eq((seen.receive() ?? "").ends_with(" -> error.type,NoSuchThing,error.message,aws: sqs: it went wrong [NoSuchThing],aws.request_id,req-9,http.response.status_code,404"), true)
+}
+
+fn test_a_network_failure_traced_over_several_attempts() {
+  let seen: Channel[String] = channel(10)
+  let s = local(23698).with_attempts(2).traced(start, ended(seen))
+  s.call_json("sqs", "AmazonSQS.ListQueues", "\{}") catch e { "" }
+  let line = seen.receive() ?? ""
+  assert_eq(line.contains(" -> error.type,Unavailable,error.message,aws: sqs: could not connect"), true)
+  assert_eq(line.ends_with(",aws.attempts,2"), true)
+}
+
+// ================================================================ sessions and credentials
+
+fn test_a_session_finds_its_region_and_credentials() -> ! {
+  clean()
+  assert_eq(outcome_session(aws.session()), "Invalid: aws: no region: set AWS_REGION (like ca-central-1), or `region` in the profile")
+  set("AWS_DEFAULT_REGION", "eu-west-3")
+  assert_eq(aws.find_region(), "eu-west-3")
+  set("AWS_REGION", "ca-central-1")
+  assert_eq(aws.find_region(), "ca-central-1")
+  set("AWS_ACCESS_KEY_ID", "AKIA")
+  set("AWS_SECRET_ACCESS_KEY", "s")
+  let s = aws.session()?
+  assert_eq(s.region, "ca-central-1")
+  assert_eq(s.attempts, 3)
+  assert_eq(s.credentials()?.access_key, "AKIA")
+  assert_eq(s.in_region("us-east-1").region, "us-east-1")
+  assert_eq(s.with_credentials(aws.credentials("OTHER", "x", "")).credentials()?.access_key, "OTHER")
+}
+
+fn outcome_session(r: aws.Session!) -> String {
+  match r {
+    ok(s) -> s.region
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+fn test_max_attempts_from_the_environment_or_the_profile() {
+  clean()
+  set("AWS_ACCESS_KEY_ID", "AKIA")
+  set("AWS_SECRET_ACCESS_KEY", "s")
+  set("AWS_MAX_ATTEMPTS", "7")
+  assert_eq(outcome_attempts(aws.session_in("ca-central-1")), "7")
+  set("AWS_MAX_ATTEMPTS", "0")
+  assert_eq(outcome_attempts(aws.session_in("ca-central-1")), "Invalid: aws: max_attempts is at least 1, not 0")
+  set("AWS_MAX_ATTEMPTS", "many")
+  assert_eq(outcome_attempts(aws.session_in("ca-central-1")), "Invalid: aws: max_attempts is a number, not many")
+
+  let dir = "{env.get("PWD") ?? "."}/.tmp-{os.pid()}"
+  fs.make_dir(dir) catch e { panic(e.message) }
+  fs.write("{dir}/config", "[default]\nmax_attempts = 5\nregion = ap-south-1\n") catch e { panic(e.message) }
+  set("AWS_CONFIG_FILE", "{dir}/config")
+  set("AWS_MAX_ATTEMPTS", "")
+  assert_eq(outcome_attempts(aws.session_in("ca-central-1")), "5")
+  // A profile with no credentials of its own: the chain goes on.
+  set("AWS_ACCESS_KEY_ID", "")
+  set("AWS_SECRET_ACCESS_KEY", "")
+  assert_eq(outcome_attempts(aws.session_in("ca-central-1")).starts_with("Unauthorized"), true)
+  fs.remove_all(dir) catch e {}
+}
+
+fn outcome_attempts(r: aws.Session!) -> String {
+  match r {
+    ok(s) -> "{s.attempts}"
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+fn test_a_session_without_credentials() {
+  let s = aws.Session("ca-central-1", none, none, {}, 1000, 1, none)
+  match s.credentials() {
+    ok(_) -> panic("credentials")
+    err(e) -> assert_eq(e.message, "aws: this session has no credentials")
+  }
+}
+
+/*
+  Temporary credentials are kept by a process that fetches them again 5
+  minutes before they expire: here from a pretend container endpoint
+  whose answers expire soon, then later, then fail.
+*/
+fn expiring(key: String, at: Int) -> http.Response {
+  http.text("\{\"AccessKeyId\":\"{key}\",\"SecretAccessKey\":\"s\",\"Token\":\"t\",\"Expiration\":\"{time.from_unix_ms(at).utc().iso()}\"}")
+}
+
+fn test_temporary_credentials_are_kept_fresh() -> ! {
+  clean()
+  let now = time.now().unix_ms()
+  pretend(23657, [expiring("FIRST", now + 60_000), expiring("SECOND", now + 3_600_000), http.text("").status(500)])
+  set("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:23657/")
+  let s = aws.session_in("ca-central-1")?
+  // FIRST expires within 5 minutes: the next use fetches SECOND.
+  assert_eq(s.credentials()?.access_key, "SECOND")
+  // SECOND has an hour left: kept, nothing fetched.
+  assert_eq(s.credentials()?.access_key, "SECOND")
+}
+
+fn test_a_refresh_that_fails() -> ! {
+  clean()
+  let now = time.now().unix_ms()
+  pretend(23658, [expiring("SOON", now + 120_000), http.text("").status(500), expiring("GONE", now - 1_000), http.text("").status(500)])
+  set("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:23658/")
+  let s = aws.session_in("ca-central-1")?
+  // Not expired yet: the old ones still work while fetching fails.
+  assert_eq(s.credentials()?.access_key, "SOON")
+
+  let t = aws.session_in("ca-central-1")?
+  match t.credentials() {
+    ok(_) -> panic("expired credentials used")
+    err(e) -> assert_eq(e.message, "aws: the container's credentials: status 500")
+  }
+}
+
+// ================================================================ regions and endpoints
+
+fn test_endpoints() {
+  clean()
+  assert_eq(aws.endpoint_for("sqs", "ca-central-1", "sqs"), "https://sqs.ca-central-1.amazonaws.com")
+  assert_eq(aws.endpoint_for("sqs", "cn-north-1", "sqs"), "https://sqs.cn-north-1.amazonaws.com.cn")
+  set("AWS_USE_FIPS_ENDPOINT", "true")
+  assert_eq(aws.endpoint_for("sqs", "us-east-1", "sqs"), "https://sqs-fips.us-east-1.amazonaws.com")
+  set("AWS_USE_DUALSTACK_ENDPOINT", "TRUE")
+  assert_eq(aws.endpoint_for("sqs", "us-east-1", "sqs"), "https://sqs-fips.us-east-1.api.aws")
+  set("AWS_ENDPOINT_URL", "http://localhost:4566/")
+  assert_eq(aws.endpoint_for("sqs", "us-east-1", "sqs"), "http://localhost:4566")
+  set("AWS_ENDPOINT_URL_SQS", "http://localhost:9324")
+  assert_eq(aws.endpoint_for("sqs", "us-east-1", "sqs"), "http://localhost:9324")
+  set("AWS_ENDPOINT_URL_SECRETS_MANAGER", "http://localhost:1/")
+  assert_eq(aws.endpoint_for("secrets-manager", "us-east-1", "secretsmanager"), "http://localhost:1")
+}
+
+fn test_the_region_on_ec2_or_nowhere() {
+  clean()
+  // Metadata off: no region from anywhere.
+  assert_eq(aws.find_region(), "")
+  // On: the instance metadata service, at its usual address when none is
+  // set (here not an EC2 instance: nothing, within a second).
+  set("AWS_EC2_METADATA_DISABLED", "false")
+  let started = time.now_ms()
+  assert_eq(aws.find_region(), "")
+  assert_eq(time.now_ms() - started < 5_000, true)
+}
+
+// ================================================================ signing
+
+fn test_temporary_credentials_sign_with_their_token() {
+  let c = aws.credentials("ASIA", "secret", "session-token")
+  let h = aws.sign("POST", "https://sqs.ca-central-1.amazonaws.com/", {"Content-Type": "application/x-amz-json-1.0", "X-Amz-Target": "  AmazonSQS.ListQueues  "}, "\{}".to_bytes(), "sqs", "ca-central-1", c, time.from_unix(1_766_000_000))
+  assert_eq(h["x-amz-security-token"] ?? "-", "session-token")
+  assert_eq(h["x-amz-target"] ?? "-", "AmazonSQS.ListQueues")
+  assert_eq((h["authorization"] ?? "").contains("SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-amz-target,"), true)
+  assert_eq(h["x-amz-date"] ?? "-", "20251217T193320Z")
+}
+
+fn test_canonical_queries_paths_and_headers() {
+  let c = aws.credentials("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "")
+  let at = time.from_unix(1_440_938_160)
+  // The same request written two ways signs the same: query order,
+  // encodings, spaces in header values.
+  let a = aws.sign("GET", "https://example.amazonaws.com/a b/%41?b=2&a=1&c&&x=%7e", {"X-Note": "one   two"}, "".to_bytes(), "service", "us-east-1", c, at)
+  let b = aws.sign("GET", "https://example.amazonaws.com/a%20b/A?x=~&c=&a=1&b=2", {"x-note": " one two "}, "".to_bytes(), "service", "us-east-1", c, at)
+  assert_eq(a["authorization"] ?? "a", b["authorization"] ?? "b")
+  // No scheme and no path.
+  let d = aws.sign("GET", "example.amazonaws.com", {}, "".to_bytes(), "service", "us-east-1", c, at)
+  assert_eq(d["host"] ?? "-", "example.amazonaws.com")
+}
+
+fn test_small_pieces() {
+  assert_eq(aws.uri_encode("a b/c~é"), "a%20b%2Fc~%C3%A9")
+  assert_eq(aws.sorted(["b", "a", "ab", "B", ""]).join(","), ",B,a,ab,b")
+}
+
+fn test_the_older_error_code_is_kept() {
+  pretend(23659, [sqs_error_answer()])
+  match local(23659).call_json("sqs", "AmazonSQS.GetQueueUrl", "\{}") {
+    ok(_) -> panic("found")
+    err(e) -> {
+      assert_eq(kind(e), "NotFound")
+      assert_eq(e.fields["query_code"] ?? "-", "AWS.SimpleQueueService.NonExistentQueue")
+    }
+  }
+}
+
+fn test_pauses_between_attempts_grow_up_to_20_seconds() {
+  for n in [1, 2, 5, 9, 12, 30] {
+    let pause = aws.backoff(n)
+    assert_eq(pause >= 0 and pause <= 20_000, true)
+  }
+}
+
+fn test_percent_escapes_and_odd_input() {
+  let c = aws.credentials("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "")
+  let at = time.from_unix(1_440_938_160)
+  let a = aws.sign("GET", "https://e.amazonaws.com/?k=%4A%4a&bad=%zz&end=%4", {}, "".to_bytes(), "s", "us-east-1", c, at)
+  let b = aws.sign("GET", "https://e.amazonaws.com/?k=JJ&bad=%25zz&end=%254", {}, "".to_bytes(), "s", "us-east-1", c, at)
+  assert_eq(a["authorization"] ?? "a", b["authorization"] ?? "b")
+  assert_eq(aws.parse_time("soon"), 0)
+  assert_eq(aws.parse_time(""), 0)
+  assert_eq(aws.xml_tag("<Code>never closed", "Code"), "")
+  assert_eq(aws.xml_tag("<a>&lt;b&gt; &quot;c&quot; &apos;d&apos; &amp;</a>", "a"), "<b> \"c\" 'd' &")
+}
+
+fn test_web_identity_when_sts_cant_be_reached() {
+  clean()
+  let dir = "{env.get("PWD") ?? "."}/.tmp-{os.pid()}"
+  fs.make_dir(dir) catch e { panic(e.message) }
+  fs.write("{dir}/token", "t") catch e { panic(e.message) }
+  set("AWS_WEB_IDENTITY_TOKEN_FILE", "{dir}/token")
+  set("AWS_ROLE_ARN", "arn:r")
+  set("AWS_ENDPOINT_URL_STS", "http://127.0.0.1:23697")
+  match aws.find_credentials("") {
+    ok(_) -> panic("found")
+    err(e) -> assert_eq(e.message.starts_with("aws: STS: "), true)
+  }
+  fs.remove_all(dir) catch e {}
+}
+
+// ================================================================ clock skew
+
+fn skewed(date: String) -> http.Response {
+  http.text("\{\"__type\":\"InvalidSignatureException\",\"message\":\"Signature expired\"}").status(400).with_header("Date", date)
+}
+
+fn test_a_clock_thats_off_is_corrected() -> ! {
+  let dates: Channel[String] = channel(10)
+  pretend_dated(23660, [skewed("Sun, 20 Dec 2099 15:04:05 GMT"), http.text("ok")], dates)
+  let s = local(23660).with_attempts(1)
+  assert_eq(s.call_json("svc", "T.Op", "\{}")?, "ok")
+  let first = dates.receive() ?? ""
+  // Signed again with the server's time.
+  assert_eq(dates.receive() ?? "", "20991220T150405Z")
+  assert_eq(first.starts_with("2099"), false)
+}
+
+fn test_a_signature_refused_with_the_clock_right() {
+  let now = time.now().utc().format("ddd, DD MMM YYYY HH:mm:ss [GMT]")
+  pretend(23661, [skewed(now), skewed("not a date"), skewed("Sun, 20 Dec 2099 15:04:05 GMT"), skewed("Sun, 20 Dec 2099 15:04:05 GMT"), error_answer(400, "ValidationException").with_header("Date", "Sun, 20 Dec 2099 15:04:05 GMT")])
+  let s = local(23661).with_attempts(1)
+  // Within 4 minutes: not a clock problem, so not tried again.
+  assert_eq(outcome(s.call_json("svc", "T.Op", "\{}")), "Unauthorized: aws: svc: Signature expired [InvalidSignatureException]")
+  assert_eq(outcome(s.call_json("svc", "T.Op", "\{}")).starts_with("Unauthorized"), true)
+  // Corrected once per call, not twice.
+  assert_eq(outcome(s.call_json("svc", "T.Op", "\{}")).starts_with("Unauthorized"), true)
+  // Another refusal, with the server's clock far off: not a signature
+  // problem, so nothing is corrected.
+  assert_eq(outcome(s.call_json("svc", "T.Op", "\{}")).starts_with("Invalid"), true)
+}
+
+// ================================================================ addresses from the profile
+
+fn test_addresses_from_the_profile() {
+  clean()
+  let dir = "{env.get("PWD") ?? "."}/.tmp-{os.pid()}"
+  fs.make_dir(dir) catch e { panic(e.message) }
+  fs.write("{dir}/config", """
+[default]
+endpoint_url = http://localhost:4566/
+services = local
+
+[profile plain]
+region = ca-central-1
+
+[profile ignoring]
+endpoint_url = http://localhost:4566
+ignore_configured_endpoint_urls = true
+
+[services local]
+sqs =
+  endpoint_url = http://localhost:9324/
+secrets_manager =
+	endpoint_url = http://localhost:7000
+""") catch e { panic(e.message) }
+  set("AWS_CONFIG_FILE", "{dir}/config")
+  let s = aws.session_with("ca-central-1", aws.credentials("A", "B", ""))
+  assert_eq(s.endpoint("sqs", "sqs"), "http://localhost:9324")
+  assert_eq(s.endpoint("secrets-manager", "secretsmanager"), "http://localhost:7000")
+  assert_eq(s.endpoint("sns", "sns"), "http://localhost:4566")
+  assert_eq(aws.endpoint_for("sqs", "ca-central-1", "sqs"), "http://localhost:9324")
+
+  // The environment comes before the profile.
+  set("AWS_ENDPOINT_URL", "http://localhost:1")
+  assert_eq(s.endpoint("sqs", "sqs"), "http://localhost:1")
+  // And none of them count when told to ignore them.
+  set("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "true")
+  assert_eq(s.endpoint("sqs", "sqs"), "https://sqs.ca-central-1.amazonaws.com")
+  set("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS", "")
+  set("AWS_ENDPOINT_URL", "")
+
+  set("AWS_PROFILE", "ignoring")
+  assert_eq(aws.endpoint_for("sqs", "ca-central-1", "sqs"), "https://sqs.ca-central-1.amazonaws.com")
+  set("AWS_PROFILE", "plain")
+  assert_eq(aws.endpoint_for("sqs", "ca-central-1", "sqs"), "https://sqs.ca-central-1.amazonaws.com")
+  set("AWS_PROFILE", "nobody")
+  assert_eq(aws.endpoint_for("sqs", "ca-central-1", "sqs"), "https://sqs.ca-central-1.amazonaws.com")
+  fs.remove_all(dir) catch e {}
+}
