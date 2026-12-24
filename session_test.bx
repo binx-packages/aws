@@ -101,7 +101,7 @@ fn test_every_error_has_its_kind() {
   answers.push(http.text("not json").status(418))
   answers.push(http.text("").status(302))
   answers.push(http.text("\{\"__type\":\"NoHash\",\"Message\":\"capital M\"}").status(400))
-  pretend(23652, answers)
+  let _ = pretend(23652, answers)
   let s = local(23652).with_attempts(1)
   var got: List[String] = []
   for _ in 0..answers.len() {
@@ -122,7 +122,7 @@ fn test_every_error_has_its_kind() {
 }
 
 fn test_conflicts_by_their_codes() {
-  pretend(23653, [error_answer(400, "QueueNameExists"), error_answer(400, "PurgeQueueInProgress"), error_answer(400, "TableAlreadyExists"), error_answer(400, "ConditionalCheckFailedException")])
+  let _ = pretend(23653, [error_answer(400, "QueueNameExists"), error_answer(400, "PurgeQueueInProgress"), error_answer(400, "TableAlreadyExists"), error_answer(400, "ConditionalCheckFailedException")])
   let s = local(23653).with_attempts(1)
   for _ in 0..4 {
     assert_eq(outcome(s.call_json("svc", "T.Op", "\{}")).starts_with("Conflict"), true)
@@ -130,13 +130,13 @@ fn test_conflicts_by_their_codes() {
 }
 
 fn test_throttling_and_server_errors_are_tried_again() -> ! {
-  pretend(23654, [error_answer(400, "ThrottlingException"), http.text("").status(429), http.text("").status(503), http.text("done")])
+  let _ = pretend(23654, [error_answer(400, "ThrottlingException"), http.text("").status(429), http.text("").status(503), http.text("done")])
   let s = local(23654).with_attempts(4)
   assert_eq(s.call_json("svc", "T.Op", "\{}")?, "done")
 }
 
 fn test_attempts_run_out() {
-  pretend(23655, [error_answer(400, "SlowDown"), error_answer(500, "InternalError"), error_answer(400, "ValidationException")])
+  let _ = pretend(23655, [error_answer(400, "SlowDown"), error_answer(500, "InternalError"), error_answer(400, "ValidationException")])
   let s = local(23655).with_attempts(2)
   let r = outcome(s.call_json("svc", "T.Op", "\{}"))
   assert_eq(r, "Unavailable: aws: svc: it went wrong [InternalError]")
@@ -162,7 +162,7 @@ fn ended(seen: Channel[String]) -> fn(String, List[String]) {
 }
 
 fn test_calls_are_traced() -> ! {
-  pretend(23656, [http.text("ok"), error_answer(400, "Throttling"), http.text("ok"), error_answer(404, "NoSuchThing")])
+  let _ = pretend(23656, [http.text("ok"), error_answer(400, "Throttling"), http.text("ok"), error_answer(404, "NoSuchThing")])
   let seen: Channel[String] = channel(10)
   let s = local(23656).traced(start, ended(seen))
   s.call_json("sqs", "AmazonSQS.ListQueues", "\{}")?
@@ -259,7 +259,7 @@ fn expiring(key: String, at: Int) -> http.Response {
 fn test_temporary_credentials_are_kept_fresh() -> ! {
   clean()
   let now = time.now().unix_ms()
-  pretend(23657, [expiring("FIRST", now + 60_000), expiring("SECOND", now + 3_600_000), http.text("").status(500)])
+  let _ = pretend(23657, [expiring("FIRST", now + 60_000), expiring("SECOND", now + 3_600_000), http.text("").status(500)])
   set("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:23657/")
   let s = aws.session_in("ca-central-1")?
   // FIRST expires within 5 minutes: the next use fetches SECOND.
@@ -271,7 +271,7 @@ fn test_temporary_credentials_are_kept_fresh() -> ! {
 fn test_a_refresh_that_fails() -> ! {
   clean()
   let now = time.now().unix_ms()
-  pretend(23658, [expiring("SOON", now + 120_000), http.text("").status(500), expiring("GONE", now - 1_000), http.text("").status(500)])
+  let _ = pretend(23658, [expiring("SOON", now + 120_000), http.text("").status(500), expiring("GONE", now - 1_000), http.text("").status(500)])
   set("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:23658/")
   let s = aws.session_in("ca-central-1")?
   // Not expired yet: the old ones still work while fetching fails.
@@ -346,7 +346,7 @@ fn test_small_pieces() {
 }
 
 fn test_the_older_error_code_is_kept() {
-  pretend(23659, [sqs_error_answer()])
+  let _ = pretend(23659, [sqs_error_answer()])
   match local(23659).call_json("sqs", "AmazonSQS.GetQueueUrl", "\{}") {
     ok(_) -> panic("found")
     err(e) -> {
@@ -398,7 +398,7 @@ fn skewed(date: String) -> http.Response {
 
 fn test_a_clock_thats_off_is_corrected() -> ! {
   let dates: Channel[String] = channel(10)
-  pretend_dated(23660, [skewed("Sun, 20 Dec 2099 15:04:05 GMT"), http.text("ok")], dates)
+  let _ = pretend_dated(23660, [skewed("Sun, 20 Dec 2099 15:04:05 GMT"), http.text("ok")], dates)
   let s = local(23660).with_attempts(1)
   assert_eq(s.call_json("svc", "T.Op", "\{}")?, "ok")
   let first = dates.receive() ?? ""
@@ -409,7 +409,7 @@ fn test_a_clock_thats_off_is_corrected() -> ! {
 
 fn test_a_signature_refused_with_the_clock_right() {
   let now = time.now().utc().format("ddd, DD MMM YYYY HH:mm:ss [GMT]")
-  pretend(23661, [skewed(now), skewed("not a date"), skewed("Sun, 20 Dec 2099 15:04:05 GMT"), skewed("Sun, 20 Dec 2099 15:04:05 GMT"), error_answer(400, "ValidationException").with_header("Date", "Sun, 20 Dec 2099 15:04:05 GMT")])
+  let _ = pretend(23661, [skewed(now), skewed("not a date"), skewed("Sun, 20 Dec 2099 15:04:05 GMT"), skewed("Sun, 20 Dec 2099 15:04:05 GMT"), error_answer(400, "ValidationException").with_header("Date", "Sun, 20 Dec 2099 15:04:05 GMT")])
   let s = local(23661).with_attempts(1)
   // Within 4 minutes: not a clock problem, so not tried again.
   assert_eq(outcome(s.call_json("svc", "T.Op", "\{}")), "Unauthorized: aws: svc: Signature expired [InvalidSignatureException]")
