@@ -275,9 +275,10 @@ private fn sso(name: String, p: Map[String, String]) -> Credentials! {
   }
 
   let file = "{home()}/.aws/sso/cache/{crypto.sha1(cache_key.to_bytes()).hex()}.json"
-  let cached: SsoToken? = json.decode(fs.read(file) catch e {
+  let saved = fs.read(file) catch e {
     return Unauthorized("aws: profile {name}: no SSO login found: run `aws sso login --profile {name}`")
-  })
+  }
+  let cached: SsoToken? = json.decode(saved)
   let token = match cached {
     some(v) -> v
     none -> {
@@ -477,9 +478,10 @@ private fn from_container() -> Credentials?! {
   var token = setting("AWS_CONTAINER_AUTHORIZATION_TOKEN")
   let token_file = setting("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")
   if token_file != "" {
-    token = (fs.read(token_file) catch e {
+    let saved = fs.read(token_file) catch e {
       return Unauthorized("aws: the container's token {token_file} can't be read: {e.message}")
-    }).trim()
+    }
+    token = saved.trim()
   }
   var headers: Map[String, String] = {}
   if token != "" {

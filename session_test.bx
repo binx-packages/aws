@@ -169,14 +169,14 @@ fn test_calls_are_traced() -> ! {
   assert_eq(seen.receive() ?? "", "span[rpc.system,aws-api,rpc.service,sqs,rpc.method,ListQueues,cloud.region,ca-central-1,server.address,http://127.0.0.1:23656] -> ")
   s.call_json("sqs", "AmazonSQS.ListQueues", "\{}")?
   assert_eq((seen.receive() ?? "").ends_with(" -> aws.attempts,2"), true)
-  s.with_attempts(1).call_json("sqs", "AmazonSQS.GetQueueUrl", "\{}") catch e { "" }
+  s.with_attempts(1).call_json("sqs", "AmazonSQS.GetQueueUrl", "\{}") catch e {}
   assert_eq((seen.receive() ?? "").ends_with(" -> error.type,NoSuchThing,error.message,aws: sqs: it went wrong [NoSuchThing],aws.request_id,req-9,http.response.status_code,404"), true)
 }
 
 fn test_a_network_failure_traced_over_several_attempts() {
   let seen: Channel[String] = channel(10)
   let s = local(23698).with_attempts(2).traced(start, ended(seen))
-  s.call_json("sqs", "AmazonSQS.ListQueues", "\{}") catch e { "" }
+  s.call_json("sqs", "AmazonSQS.ListQueues", "\{}") catch e {}
   let line = seen.receive() ?? ""
   assert_eq(line.contains(" -> error.type,Unavailable,error.message,aws: sqs: could not connect"), true)
   assert_eq(line.ends_with(",aws.attempts,2"), true)
