@@ -24,7 +24,7 @@
     regions          which region, and each service's address there
     sessions         credentials kept fresh, shared by every process
     calling          the JSON protocol, retries, failures
-    signing          Signature Version 4
+    signing          Signature Version 4, S3's own rules, presigned addresses
     small pieces     hex, URL encoding, INI files, XML tags, sorting
 */
 
@@ -941,9 +941,10 @@ private fn worth_retrying(e: Error) -> Bool {
   }
 }
 
-// The pause before attempt `n` + 1: 100 ms doubled each time, up to 20 s,
-// a random part of it ("full jitter").
-private fn backoff(n: Int) -> Int {
+// The pause before attempt `n` + 1, in milliseconds: 100 doubled each
+// time, up to 20 seconds, a random part of it ("full jitter"). For the
+// packages that have their own retry loop.
+fn backoff(n: Int) -> Int {
   var top = 100
   for _ in 1..n {
     top = top * 2
@@ -1050,7 +1051,7 @@ private fn is_skew(code: String) -> Bool {
 
 // An HTTP Date header ("Sun, 20 Dec 2026 15:04:05 GMT") in milliseconds
 // since 1970; 0 if there's none or it can't be read.
-private fn server_time(date: String) -> Int {
+fn server_time(date: String) -> Int {
   if date == "" {
     return 0
   }
@@ -1144,38 +1145,132 @@ private fn trace_end(s: Session, token: String, e: Error, attempts: Int) {
 */
 fn sign(method: String, url: String, headers: Map[String, String], body: Bytes, service: String, region: String, c: Credentials, now: time.Time) -> Map[String, String] {
   let u = parts_of(url)
-  let stamp = now.utc().format("YYYYMMDD[T]HHmmss[Z]")
-  let day = stamp.slice(0, 8)
+  let stamp = stamp_of(now)
 
-  var all: Map[String, String] = {}
-  for k in headers.keys() {
-    all[k.lower()] = (headers[k] ?? "").trim()
-  }
+  var all = lowered(headers)
   all["host"] = u.host
   all["x-amz-date"] = stamp
   if c.session_token != "" {
     all["x-amz-security-token"] = c.session_token
   }
 
-  let names = sorted(all.keys())
+  let scope = Scope(stamp, region, service)
+  let signed = sorted(all.keys()).join(";")
+  let signature = signature_of(method, canonical_path(u.path), canonical_query(u.query), all, crypto.sha256(body).hex(), scope, c.secret_key)
+
+  all["authorization"] = "AWS4-HMAC-SHA256 Credential={c.access_key}/{scope.text()}, SignedHeaders={signed}, Signature={signature}"
+  all
+}
+
+/*
+  What S3 takes instead of a body's SHA-256 when the body isn't signed:
+  for HTTPS, where TLS already protects it, and for presigned addresses,
+  made before the body is known.
+*/
+let UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD"
+
+/*
+  `sign`, by S3's own rules: the path is encoded once, not twice, and
+  X-Amz-Content-Sha256 says what the body is. `payload` is the body's
+  SHA-256 in hex, or UNSIGNED_PAYLOAD.
+*/
+fn sign_s3(method: String, url: String, headers: Map[String, String], payload: String, region: String, c: Credentials, now: time.Time) -> Map[String, String] {
+  let u = parts_of(url)
+  let scope = Scope(stamp_of(now), region, "s3")
+
+  var all = lowered(headers)
+  all["host"] = u.host
+  all["x-amz-date"] = scope.stamp
+  all["x-amz-content-sha256"] = payload
+  if c.session_token != "" {
+    all["x-amz-security-token"] = c.session_token
+  }
+
+  let signed = sorted(all.keys()).join(";")
+  let signature = signature_of(method, path_once(u.path), canonical_query(u.query), all, payload, scope, c.secret_key)
+
+  all["authorization"] = "AWS4-HMAC-SHA256 Credential={c.access_key}/{scope.text()}, SignedHeaders={signed}, Signature={signature}"
+  all
+}
+
+/*
+  A presigned S3 address: whoever has it can make this one request, for
+  `expires_s` seconds from `now` (1 second to 7 days), without
+  credentials. The signature is in the query. `headers` (a content type,
+  say) are signed too: the request must then carry them exactly.
+  Temporary credentials end the address when they expire, even sooner.
+*/
+fn presign_s3(method: String, url: String, headers: Map[String, String], expires_s: Int, region: String, c: Credentials, now: time.Time) -> String! {
+  if expires_s < 1 or expires_s > 604_800 {
+    return Invalid("aws: a presigned address lasts from 1 second to 7 days (604800 seconds), not {expires_s}")
+  }
+  let u = parts_of(url)
+  let scope = Scope(stamp_of(now), region, "s3")
+
+  var all = lowered(headers)
+  all["host"] = u.host
+  let signed = sorted(all.keys()).join(";")
+
+  var query = if u.query == "" { "" } else { "{u.query}&" }
+  query = query + "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={uri_encode("{c.access_key}/{scope.text()}")}&X-Amz-Date={scope.stamp}&X-Amz-Expires={expires_s}&X-Amz-SignedHeaders={uri_encode(signed)}"
+  if c.session_token != "" {
+    query = query + "&X-Amz-Security-Token={uri_encode(c.session_token)}"
+  }
+
+  let path = path_once(u.path)
+  let canonical = canonical_query(query)
+  let signature = signature_of(method, path, canonical, all, UNSIGNED_PAYLOAD, scope, c.secret_key)
+  let scheme = url.slice(0, (url.find("://") ?? -3) + 3)
+  "{scheme}{u.host}{path}?{canonical}&X-Amz-Signature={signature}"
+}
+
+// When, where and for what a signature is good.
+type Scope {
+  // 20130524T000000Z
+  stamp: String
+  region: String
+  service: String
+
+  fn day(self) -> String {
+    self.stamp.slice(0, 8)
+  }
+
+  fn text(self) -> String {
+    "{self.day()}/{self.region}/{self.service}/aws4_request"
+  }
+}
+
+private fn stamp_of(now: time.Time) -> String {
+  now.utc().format("YYYYMMDD[T]HHmmss[Z]")
+}
+
+private fn lowered(headers: Map[String, String]) -> Map[String, String] {
+  var all: Map[String, String] = {}
+  for k in headers.keys() {
+    all[k.lower()] = (headers[k] ?? "").trim()
+  }
+  all
+}
+
+/*
+  The signature itself, in hex. `path` and `query` are in AWS's canonical
+  form already, and `headers` (names in lowercase) are all signed.
+*/
+private fn signature_of(method: String, path: String, query: String, headers: Map[String, String], payload: String, scope: Scope, secret: String) -> String {
+  let names = sorted(headers.keys())
   var canonical_headers = ""
   for n in names {
-    canonical_headers = canonical_headers + "{n}:{collapse(all[n] ?? "")}\n"
+    canonical_headers = canonical_headers + "{n}:{collapse(headers[n] ?? "")}\n"
   }
-  let signed = names.join(";")
 
-  let request = "{method}\n{canonical_path(u.path)}\n{canonical_query(u.query)}\n{canonical_headers}\n{signed}\n{crypto.sha256(body).hex()}"
-  let scope = "{day}/{region}/{service}/aws4_request"
-  let to_sign = "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{crypto.sha256(request.to_bytes()).hex()}"
+  let request = "{method}\n{path}\n{query}\n{canonical_headers}\n{names.join(";")}\n{payload}"
+  let to_sign = "AWS4-HMAC-SHA256\n{scope.stamp}\n{scope.text()}\n{crypto.sha256(request.to_bytes()).hex()}"
 
-  let k_date = crypto.hmac_sha256("AWS4{c.secret_key}".to_bytes(), day.to_bytes())
-  let k_region = crypto.hmac_sha256(k_date, region.to_bytes())
-  let k_service = crypto.hmac_sha256(k_region, service.to_bytes())
+  let k_date = crypto.hmac_sha256("AWS4{secret}".to_bytes(), scope.day().to_bytes())
+  let k_region = crypto.hmac_sha256(k_date, scope.region.to_bytes())
+  let k_service = crypto.hmac_sha256(k_region, scope.service.to_bytes())
   let k_signing = crypto.hmac_sha256(k_service, "aws4_request".to_bytes())
-  let signature = crypto.hmac_sha256(k_signing, to_sign.to_bytes()).hex()
-
-  all["authorization"] = "AWS4-HMAC-SHA256 Credential={c.access_key}/{scope}, SignedHeaders={signed}, Signature={signature}"
-  all
+  crypto.hmac_sha256(k_signing, to_sign.to_bytes()).hex()
 }
 
 type UrlParts {
@@ -1207,6 +1302,15 @@ private fn canonical_path(path: String) -> String {
   var out: List[String] = []
   for seg in path.split("/") {
     out.push(uri_encode(uri_encode_keep(seg)))
+  }
+  out.join("/")
+}
+
+// S3's: each segment encoded once, whatever was encoded already.
+private fn path_once(path: String) -> String {
+  var out: List[String] = []
+  for seg in path.split("/") {
+    out.push(uri_encode(uri_decode(seg)))
   }
   out.join("/")
 }

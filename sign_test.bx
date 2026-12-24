@@ -2,6 +2,7 @@
 // the signature must match theirs exactly, or AWS refuses the request.
 
 import aws
+import crypto
 import time
 
 fn example_key() -> aws.Credentials {
@@ -23,4 +24,80 @@ fn test_get_vanilla() {
 fn test_the_iam_example() {
   let h = aws.sign("GET", "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08", {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}, "".to_bytes(), "iam", "us-east-1", example_key(), at("2015-08-30T12:36:00Z"))
   assert_eq(h["authorization"] ?? "", "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/iam/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7")
+}
+
+// ================================================================ S3
+
+// AWS's published S3 examples (Amazon S3 API Reference, "Signature
+// Calculations for the Authorization Header" and "Authenticating
+// Requests: Using Query Parameters"): their key, bucket and day.
+
+fn s3_key() -> aws.Credentials {
+  aws.credentials("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "")
+}
+
+fn s3_day() -> time.Time {
+  at("2013-05-24T00:00:00Z")
+}
+
+fn sha(text: String) -> String {
+  crypto.sha256(text.to_bytes()).hex()
+}
+
+// The signature at the end of an Authorization header.
+fn signature(h: Map[String, String]) -> String {
+  let parts = (h["authorization"] ?? "").split("Signature=")
+  parts[parts.len() - 1]
+}
+
+fn test_s3_get_object_example() {
+  let h = aws.sign_s3("GET", "https://examplebucket.s3.amazonaws.com/test.txt", {"Range": "bytes=0-9"}, sha(""), "us-east-1", s3_key(), s3_day())
+  assert_eq(h["authorization"] ?? "", "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41")
+  assert_eq(h["x-amz-content-sha256"] ?? "", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+}
+
+// The key has a `$`, which is encoded once.
+fn test_s3_put_object_example() {
+  for url in ["https://examplebucket.s3.amazonaws.com/test$file.text", "https://examplebucket.s3.amazonaws.com/test%24file.text"] {
+    let h = aws.sign_s3("PUT", url, {"Date": "Fri, 24 May 2013 00:00:00 GMT", "x-amz-storage-class": "REDUCED_REDUNDANCY"}, sha("Welcome to Amazon S3."), "us-east-1", s3_key(), s3_day())
+    assert_eq(signature(h), "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd")
+  }
+}
+
+fn test_s3_bucket_lifecycle_example() {
+  let h = aws.sign_s3("GET", "https://examplebucket.s3.amazonaws.com/?lifecycle", {}, sha(""), "us-east-1", s3_key(), s3_day())
+  assert_eq(signature(h), "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543")
+}
+
+fn test_s3_list_objects_example() {
+  let h = aws.sign_s3("GET", "https://examplebucket.s3.amazonaws.com/?max-keys=2&prefix=J", {}, sha(""), "us-east-1", s3_key(), s3_day())
+  assert_eq(signature(h), "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")
+}
+
+fn test_s3_presigned_example() -> ! {
+  let url = aws.presign_s3("GET", "https://examplebucket.s3.amazonaws.com/test.txt", {}, 86_400, "us-east-1", s3_key(), s3_day())?
+  assert_eq(url, "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404")
+}
+
+// Temporary credentials: their token is signed, and goes with the request.
+fn test_s3_temporary_credentials() -> ! {
+  let c = aws.credentials("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "a/token+")
+  let h = aws.sign_s3("GET", "https://examplebucket.s3.amazonaws.com/a//b", {}, aws.UNSIGNED_PAYLOAD, "us-east-1", c, s3_day())
+  assert_eq(h["x-amz-security-token"] ?? "", "a/token+")
+  assert((h["authorization"] ?? "").contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token,"))
+
+  let url = aws.presign_s3("PUT", "http://127.0.0.1:9000/b/x%20y?versionId=7", {"Content-Type": "text/plain"}, 60, "us-east-1", c, s3_day())?
+  assert(url.starts_with("http://127.0.0.1:9000/b/x%20y?X-Amz-Algorithm="))
+  assert(url.contains("&X-Amz-Security-Token=a%2Ftoken%2B&"))
+  assert(url.contains("&X-Amz-SignedHeaders=content-type%3Bhost&"))
+  assert(url.contains("&versionId=7&X-Amz-Signature="))
+}
+
+fn test_s3_presigned_lifetimes() {
+  for seconds in [0, 604_801] {
+    match aws.presign_s3("GET", "https://examplebucket.s3.amazonaws.com/test.txt", {}, seconds, "us-east-1", s3_key(), s3_day()) {
+      ok(url) -> panic("presigned for {seconds} seconds: {url}")
+      err(e) -> assert(e.message.contains("1 second to 7 days"))
+    }
+  }
 }

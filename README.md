@@ -120,6 +120,15 @@ Every failure has a kind you can match on, with AWS's error code in the field `c
 
 `aws.sign(method, url, headers, body, service, region, credentials, time)` gives the headers to send with a request (`authorization`, `x-amz-date`, `host`, `x-amz-security-token` for temporary credentials, and yours), for APIs this package doesn't call for you. It's checked against AWS's own published examples.
 
+**S3 signs differently** (the path is encoded once, and the body's hash is a header), so it has its own functions. The s3 package uses them:
+
+| Function | Gives |
+|---|---|
+| `aws.sign_s3(method, url, headers, payload, region, credentials, time)` | The headers to send. `payload` is the body's SHA-256 in hex, or `aws.UNSIGNED_PAYLOAD`. |
+| `aws.presign_s3(method, url, headers, expires_s, region, credentials, time)` | An address anyone can use for that one request, for 1 second to 7 days. The `headers` given must be sent with it, exactly. |
+
+For packages with a retry loop of their own, `aws.backoff(attempt)` gives the pause before the next attempt, in milliseconds, and `aws.server_time(date)` reads an HTTP `Date` header.
+
 ## Compared with Go and Rust
 
 With Go's [aws-sdk-go-v2](https://github.com/aws/aws-sdk-go-v2) (`config`, `credentials`, `aws/retry`) and Rust's [aws-config](https://crates.io/crates/aws-config) and `aws-smithy-runtime`:
@@ -142,6 +151,7 @@ With Go's [aws-sdk-go-v2](https://github.com/aws/aws-sdk-go-v2) (`config`, `cred
 | Retry quota and adaptive mode (rate limiting on the client) | ❌ | ✅ | ✅ |
 | Clock skew corrected | ✅ per call | ✅ remembered | ✅ remembered |
 | Signature Version 4 | ✅ | ✅ | ✅ |
+| S3's signing and presigned addresses | ✅ | ✅ in its S3 package | ✅ in its S3 crate |
 | Signature Version 4a (multi-region) | ❌ | ✅ | ✅ |
 | Protocols | JSON | All | All |
 | Tracing | ✅ OpenTelemetry attributes | ✅ middleware | ✅ interceptors |
@@ -155,7 +165,7 @@ The ❌ rows are on BinX's [roadmap](https://binx-lang.org/docs/roadmap).
 ./test.sh
 ```
 
-No AWS account is needed. Pretend servers play STS, IAM Identity Center, the container and EC2 credential endpoints, and AWS's JSON APIs; signing is checked against AWS's published examples. Every line of the package runs (100% coverage), on Linux and macOS, on every push and once a week.
+No AWS account is needed. Pretend servers play STS, IAM Identity Center, the container and EC2 credential endpoints, and AWS's JSON APIs; signing, S3's included, is checked against AWS's published examples. Every line of the package runs (100% coverage), on Linux and macOS, on every push and once a week.
 
 ## License
 
