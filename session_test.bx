@@ -307,10 +307,12 @@ fn test_the_region_on_ec2_or_nowhere() {
   // Metadata off: no region from anywhere.
   assert_eq(aws.find_region(), "")
   // On: the instance metadata service, at its usual address when none is
-  // set (here not an EC2 instance: nothing, within a second).
+  // set. Nothing, within a second, on a computer that isn't an EC2
+  // instance; some of GitHub's are, and get their region.
   set("AWS_EC2_METADATA_DISABLED", "false")
   let started = time.now_ms()
-  assert_eq(aws.find_region(), "")
+  let region = aws.find_region()
+  assert(region == "" or region.split("-").len() >= 3, region)
   assert_eq(time.now_ms() - started < 5_000, true)
 }
 
