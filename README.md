@@ -65,7 +65,7 @@ In the SDKs' order. The first that has credentials gives them. One that is set u
 
 **Not supported, said clearly:**
 
-- `credential_process`: BinX can't run other programs yet. A profile that uses it gets an `Invalid` failure that says so.
+- `credential_process`: not supported yet. A profile that uses it gets an `Invalid` failure that says so.
 - A role that needs an MFA code (`mfa_serial`): a program can't type the code.
 
 ## Regions and addresses
@@ -140,7 +140,7 @@ With Go's [aws-sdk-go-v2](https://github.com/aws/aws-sdk-go-v2) (`config`, `cred
 | Roles that need an MFA code | ❌ a program can't type it | ✅ with a function you write | ❌ |
 | Web identity (IRSA, OIDC) | ✅ | ✅ | ✅ |
 | IAM Identity Center (SSO), with refresh | ✅ | ✅ | ✅ |
-| `credential_process` | ❌ BinX can't run programs yet | ✅ | ✅ |
+| `credential_process` | ❌ not yet | ✅ | ✅ |
 | ECS and EKS Pod Identity | ✅ | ✅ | ✅ |
 | EC2 IMDSv2, IMDSv1 fallback | ✅ | ✅ | ✅ |
 | Credentials refreshed before they expire | ✅ | ✅ | ✅ |
