@@ -37,6 +37,7 @@ A session holds what calls need: the region, credentials kept fresh, the profile
 | `aws.session()` | A session with the region and credentials found as the SDKs find them. Credentials are looked for now, so a program without any fails at the start, not on its first call. |
 | `aws.session_in(region)` | The same, in a region you give. |
 | `aws.session_with(region, aws.credentials(key, secret, token))` | Credentials you give: nothing is looked for. |
+| `aws.session_from(region, find)` | Credentials from a function of yours, asked again before they expire (see [A source of your own](#a-source-of-your-own)). |
 | `s.in_region(region)` | The same session in another region. |
 | `s.with_credentials(c)` | The same session with other credentials. |
 | `s.with_timeout(ms)` | Each attempt waits at most `ms` milliseconds (30 s by default). |
@@ -65,8 +66,29 @@ In the SDKs' order. The first that has credentials gives them. One that is set u
 
 **Not supported, said clearly:**
 
-- `credential_process`: not supported yet. A profile that uses it gets an `Invalid` failure that says so.
-- A role that needs an MFA code (`mfa_serial`): a program can't type the code.
+- A profile with `credential_process` names a program to start. This package starts none, so that it never needs that permission: such a profile gets an `Invalid` failure that says so, and your program can start it (below).
+- A role that needs an MFA code (`mfa_serial`): a program can't type the code. Yours can ask for it, and give the keys to the session (below).
+
+### A source of your own
+
+`aws.session_from(region, find)` takes the credentials from a function: a vault, a program that prints them, a role that needs a code. The function is called at once, so a program without credentials fails when it starts, and again 5 minutes before they expire: once for every process that uses the session.
+
+```binx
+import aws
+import command
+
+fn keys() -> aws.Credentials! {
+  let got = command.new("/usr/local/bin/keys").arg("--json").within(10_000).run()?.check()?
+  aws.process_credentials(got.output())
+}
+
+fn main() -> ! {
+  let s = aws.session_from("ca-central-1", keys)
+  print(s.credentials()?.source)
+}
+```
+
+`aws.process_credentials(text)` reads the form that every AWS tool prints for `credential_process`. Its failures never show what was printed, which could hold the secret.
 
 ## Regions and addresses
 
@@ -137,10 +159,11 @@ With Go's [aws-sdk-go-v2](https://github.com/aws/aws-sdk-go-v2) (`config`, `cred
 |---|---|---|---|
 | Environment, profiles, both files | ✅ | ✅ | ✅ |
 | Roles: `source_profile`, `credential_source`, external id, duration | ✅ | ✅ | ✅ |
-| Roles that need an MFA code | ❌ a program can't type it | ✅ with a function you write | ❌ |
+| Roles that need an MFA code | ✅ with a function you write | ✅ with a function you write | ❌ |
 | Web identity (IRSA, OIDC) | ✅ | ✅ | ✅ |
 | IAM Identity Center (SSO), with refresh | ✅ | ✅ | ✅ |
-| `credential_process` | ❌ not yet | ✅ | ✅ |
+| `credential_process` | ✅ with a function you write | ✅ | ✅ |
+| A source of your own | ✅ | ✅ | ✅ |
 | ECS and EKS Pod Identity | ✅ | ✅ | ✅ |
 | EC2 IMDSv2, IMDSv1 fallback | ✅ | ✅ | ✅ |
 | Credentials refreshed before they expire | ✅ | ✅ | ✅ |

@@ -238,9 +238,11 @@ private fn from_profile(name: String, region: String, depth: Int) -> Credentials
     return sso(name, p)?
   }
 
-  // A program that prints credentials: BinX can't run other programs yet.
+  // A program that prints credentials. Starting programs is a wide
+  // permission, which everyone who uses this package would have to give: the
+  // program that needs it does it, with session_from.
   if (p["credential_process"] ?? "") != "" {
-    return Invalid("aws: profile {name} uses credential_process, which this package can't run yet: use keys, SSO or a role")
+    return Invalid("aws: profile {name} uses credential_process, and this package starts no programs: run it yourself, with aws.session_from and aws.process_credentials")
   }
   none
 }
@@ -587,6 +589,43 @@ type RoleCredentials {
   Expiration: String?
 }
 
+/*
+  The credentials that a profile's `credential_process` prints, in the form
+  every AWS tool reads:
+
+    {"Version": 1, "AccessKeyId": "...", "SecretAccessKey": "...",
+     "SessionToken": "...", "Expiration": "2026-12-30T15:04:05Z"}
+
+  The last two may be missing: keys without an `Expiration` never expire.
+*/
+fn process_credentials(printed: String) -> Credentials! {
+  // The failure never shows what was printed: it could hold the secret.
+  let p: Printed = json.decode(printed) catch _ {
+    return Invalid("aws: what the credentials' program printed isn't in AWS's form (Version, AccessKeyId, SecretAccessKey)")
+  }
+  if p.Version != 1 {
+    return Invalid("aws: the credentials' program printed version {p.Version} of the form, and only 1 is known")
+  }
+  if p.AccessKeyId == "" or p.SecretAccessKey == "" {
+    return Invalid("aws: the credentials' program printed an empty key")
+  }
+  let ends = parse_time(p.Expiration ?? "")
+  if ends == 0 and (p.Expiration ?? "") != "" {
+    return Invalid("aws: the credentials' program printed an Expiration that isn't a time")
+  }
+  Credentials(p.AccessKeyId, p.SecretAccessKey, p.SessionToken ?? "", ends, "process")
+}
+
+private type Printed {
+  Version: Int
+  AccessKeyId: String
+  #[Sensitive]
+  SecretAccessKey: String
+  #[Sensitive]
+  SessionToken: String?
+  Expiration: String?
+}
+
 // ================================================================ regions
 
 /*
@@ -862,13 +901,28 @@ fn session() -> Session! {
 
 // `session` in a region given directly.
 fn session_in(region: String) -> Session! {
-  let first = find_credentials(region)?
+  session_from(region, fn() -> Credentials! { find_credentials(region) })
+}
+
+/*
+  A session whose credentials come from a function of yours: a vault, a
+  program that prints them, a role that needs a code. It's called now, and
+  again 5 minutes before what it gave expires, once for every process that
+  uses the session.
+
+    let s = aws.session_from("ca-central-1", fn() -> aws.Credentials! {
+      let got = command.new("/usr/local/bin/keys").within(10_000).run()?.check()?
+      aws.process_credentials(got.output())
+    })
+*/
+fn session_from(region: String, find: fn() -> Credentials!) -> Session! {
+  let first = find()?
   let attempts = max_attempts()?
   if first.expires_ms == 0 {
     return Session(region, none, first, configured_endpoints(), 30_000, attempts, none)
   }
   let box: Channel[Ask] = channel()
-  spawn keep(box, region, first)
+  spawn keep(box, find, first)
   Session(region, box, none, configured_endpoints(), 30_000, attempts, none)
 }
 
@@ -908,13 +962,13 @@ enum Ask {
 
 // Keeps the credentials, and fetches them again when they're 5 minutes
 // from expiring.
-private fn keep(box: Channel[Ask], region: String, first: Credentials) {
+private fn keep(box: Channel[Ask], find: fn() -> Credentials!, first: Credentials) {
   var current = first
   for ask in box {
     match ask {
       Fetch(reply) -> {
         if current.expires_ms > 0 and current.expires_ms - wall_ms() < 300_000 {
-          match find_credentials(region) {
+          match find() {
             ok(c) -> current = c
             err(e) -> {
               // Not expired yet: the old ones still work meanwhile.

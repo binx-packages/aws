@@ -8,6 +8,7 @@ import fs
 import http
 import net
 import os
+import shared
 import time
 
 // ================================================================ helpers
@@ -282,6 +283,68 @@ fn test_a_refresh_that_fails() -> ! {
     ok(_) -> panic("expired credentials used")
     err(e) -> assert_eq(e.message, "aws: the container's credentials: status 500")
   }
+}
+
+// ================================================================ a source of your own
+
+private fn printed(key: String, ends: Int) -> String {
+  "\{\"Version\": 1, \"AccessKeyId\": \"{key}\", \"SecretAccessKey\": \"s\", \"SessionToken\": \"t\", \"Expiration\": \"{time.from_unix_ms(ends).utc().iso()}\"\}"
+}
+
+fn test_credentials_from_a_function_are_kept_fresh() -> ! {
+  clean()
+  let now = time.now().unix_ms()
+  let calls = shared.number(0)
+  let s = aws.session_from("ca-central-1", fn() -> aws.Credentials! {
+    calls.add(1)
+    match calls.get() {
+      1 -> aws.process_credentials(printed("FIRST", now + 60_000))
+      _ -> aws.process_credentials(printed("SECOND", now + 3_600_000))
+    }
+  })
+  assert_eq(calls.get(), 1)
+  // FIRST ends within 5 minutes; SECOND has an hour left.
+  let c = s.credentials()
+  assert_eq("{c.access_key} {c.session_token} {c.source}", "SECOND t process")
+  assert_eq(s.in_region("us-east-1").credentials()?.access_key, "SECOND")
+  assert_eq(calls.get(), 2)
+}
+
+fn test_a_function_whose_keys_never_expire_is_asked_once() -> ! {
+  clean()
+  let calls = shared.number(0)
+  let s = aws.session_from("ca-central-1", fn() -> aws.Credentials! {
+    calls.add(1)
+    aws.process_credentials('{"Version": 1, "AccessKeyId": "AKIA", "SecretAccessKey": "s"}')
+  })
+  for _ in 0..3 {
+    assert_eq(s.credentials()?.access_key, "AKIA")
+  }
+  assert_eq(calls.get(), 1)
+}
+
+fn test_a_function_that_fails_says_so_at_once() {
+  clean()
+  match aws.session_from("ca-central-1", fn() -> aws.Credentials! { Unavailable("the vault is closed") }) {
+    ok(_) -> panic("a session without credentials")
+    err(e) -> assert_eq(e.message, "the vault is closed")
+  }
+}
+
+private fn unreadable(text: String) -> String {
+  let c = aws.process_credentials(text) catch e { return e.message }
+  "read: {c.access_key}"
+}
+
+// What was printed may hold the secret: no failure shows any of it.
+fn test_what_a_credentials_program_may_print() {
+  let form = "aws: what the credentials' program printed isn't in AWS's form (Version, AccessKeyId, SecretAccessKey)"
+  assert_eq(unreadable(""), form)
+  assert_eq(unreadable("AKIA hunter2"), form)
+  assert_eq(unreadable('{"Version": 1, "AccessKeyId": "A"}'), form)
+  assert_eq(unreadable('{"Version": 2, "AccessKeyId": "A", "SecretAccessKey": "s"}'), "aws: the credentials' program printed version 2 of the form, and only 1 is known")
+  assert_eq(unreadable('{"Version": 1, "AccessKeyId": "A", "SecretAccessKey": ""}'), "aws: the credentials' program printed an empty key")
+  assert_eq(unreadable('{"Version": 1, "AccessKeyId": "A", "SecretAccessKey": "s", "Expiration": "soon"}'), "aws: the credentials' program printed an Expiration that isn't a time")
 }
 
 // ================================================================ regions and endpoints
