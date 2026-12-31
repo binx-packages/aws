@@ -532,3 +532,28 @@ secrets_manager =
   assert_eq(aws.endpoint_for("sqs", "ca-central-1", "sqs"), "https://sqs.ca-central-1.amazonaws.com")
   fs.remove_all(dir) catch e {}
 }
+
+// A service that repeats what it got, in its message and in a field.
+fn test_what_a_service_repeats_is_hidden() -> ! {
+  clean()
+  let l = net.listen(23698) ?? panic("port 23698 is taken")
+  let answer = fn(req: http.Request) -> http.Response {
+    let proofs = "{req.header("authorization") ?? ""} {req.header("x-amz-security-token") ?? ""}"
+    let text = "\{\"__type\":\"x#Bad\",\"message\":\"got {proofs}\"}"
+    http.text(text).status(400).with_header("x-amzn-RequestId", proofs)
+  }
+  spawn http.serve_on(l, 0, answer, http.Immediate, http.start_plain)
+  set("AWS_ENDPOINT_URL", "http://127.0.0.1:23698")
+
+  let keys = aws.Credentials("A", "B", "temporary-token", 0, "test")
+  let s = aws.session_from("ca-central-1", fn() -> aws.Credentials! { keys })
+  match s.call_json("sqs", "AmazonSQS.ListQueues", "\{}") {
+    ok(_) -> panic("it was taken")
+    err(e) -> {
+      let all = "{e.message} {e.fields["request_id"] ?? ""}"
+      assert(all.contains("Signature=[hidden]"), all)
+      assert(not all.contains("temporary-token"), all)
+    }
+  }
+  clean()
+}

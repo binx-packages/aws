@@ -410,7 +410,9 @@ private fn web_identity(file: String, role: String, session_name: String, region
   let r = http.with_body(query, "application/x-www-form-urlencoded").timeout(10_000).send("POST", endpoint_for("sts", sts_region(region), "sts")) catch e {
     return Unavailable("aws: STS: {e.message}")
   }
-  sts_credentials(r, "web identity {role}")
+  sts_credentials(r, "web identity {role}") catch e {
+    return hidden(e, [token.trim(), uri_encode(token.trim())])
+  }
 }
 
 // Assumes `role` with `base` credentials: STS AssumeRole, signed.
@@ -437,7 +439,9 @@ private fn assume_role(base: Credentials, role: String, p: Map[String, String], 
   let r = http.with_headers(headers).with_bytes(body, "application/x-www-form-urlencoded").timeout(10_000).send("POST", url) catch e {
     return Unavailable("aws: STS: {e.message}")
   }
-  sts_credentials(r, "role {role}")
+  sts_credentials(r, "role {role}") catch e {
+    return hidden(e, proofs_in(headers))
+  }
 }
 
 // STS from the region, or the global endpoint's region.
@@ -882,7 +886,7 @@ type Session {
     if r.code == 200 {
       return r.body
     }
-    json_failure(service, r)
+    hidden(json_failure(service, r), proofs_in(headers))
   }
 }
 
@@ -1046,6 +1050,30 @@ type AwsError {
   __type: String?
   message: String?
   Message: String?
+}
+
+/*
+  A failure without what proves who asks. A server, or a proxy on the way, can
+  repeat what it was sent, and failures end up in logs.
+*/
+private fn hidden(e: Error, secrets: List[String]) -> Error {
+  var out = e
+  for s in secrets {
+    if s.len() > 3 {
+      out.message = out.message.replace(s, "[hidden]")
+      for name, value in out.fields {
+        out.fields[name] = value.replace(s, "[hidden]")
+      }
+    }
+  }
+  out
+}
+
+// The session's token and the signature that a request went with.
+private fn proofs_in(headers: Map[String, String]) -> List[String] {
+  let signed = headers["authorization"] ?? ""
+  let at = signed.find("Signature=") ?? -1
+  [headers["x-amz-security-token"] ?? "", at < 0 ? "" : signed.slice(at + 10, signed.len())]
 }
 
 private fn status_failure(what: String, r: http.Response) -> Error {
